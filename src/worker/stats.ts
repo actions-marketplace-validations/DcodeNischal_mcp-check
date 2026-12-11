@@ -10,6 +10,23 @@ export function issuesOf(report: Report): string {
   return JSON.stringify(report.checks.filter((c) => c.status === 'fail' || c.status === 'warn').map((c) => ({ id: c.id, t: c.title, s: c.status === 'fail' ? 'f' : 'w' })))
 }
 
+/**
+ * Whether a server's tools can change things, from their annotations, stored per server (the
+ * tool_writes column) so the stats can cross it with other checks without unpacking reports.
+ * 0: every tool declares readOnlyHint: true. 1: at least one declares it can change things
+ * (readOnlyHint: false or destructiveHint: true). 2: none declares that, but some don't say, and the
+ * spec's default for a tool that doesn't say is "may change things". Null: no tools were listed
+ * (sign-in servers), so it isn't known.
+ */
+export function toolWrites(report: Pick<Report, 'tools' | 'partial'>): 0 | 1 | 2 | null {
+  const tools = report.tools ?? []
+  if (report.partial || !tools.length) return null
+  const hints = (t: (typeof tools)[number]) => (t.annotations ?? {}) as { readOnlyHint?: unknown; destructiveHint?: unknown }
+  if (tools.some((t) => hints(t).readOnlyHint === false || hints(t).destructiveHint === true)) return 1
+  if (tools.every((t) => hints(t).readOnlyHint === true)) return 0
+  return 2
+}
+
 export interface DirectoryStats {
   ok: true
   updatedAt: string
@@ -30,6 +47,13 @@ export interface DirectoryStats {
   registry: Record<string, number>
   /** When the registry was last counted (once a day: counting it reads every row). */
   registryAt?: string
+  /**
+   * Graded servers that accept requests from any website (fail security.origin), by what their
+   * tools can do: declare they can change things, don't say (the spec's default is "may change
+   * things"), all declare read-only, or not known yet (reports saved before tool_writes existed,
+   * filled in as servers are re-checked).
+   */
+  originOpen?: { total: number; canWrite: number; unannotated: number; readOnly: number; unknown: number }
 }
 
 const LISTED = `listed = 1 AND blocked = 0`
@@ -58,14 +82,19 @@ export async function refreshStatsIfDue(db: D1Database): Promise<boolean> {
 
 async function refreshStats(db: D1Database, previous?: DirectoryStats): Promise<DirectoryStats> {
   const stats = await directoryStats(db, previous)
-  await db.prepare(`INSERT INTO settings (key, value) VALUES ('directory_stats', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1`).bind(JSON.stringify(stats)).run()
+  const json = JSON.stringify(stats)
+  await db.batch([
+    db.prepare(`INSERT INTO settings (key, value) VALUES ('directory_stats', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1`).bind(json),
+    // The day's row in the history, rewritten at each refresh so it ends up as the day's last numbers.
+    db.prepare(`INSERT INTO stats_history (day, stats) VALUES (?1, ?2) ON CONFLICT (day) DO UPDATE SET stats = ?2`).bind(stats.updatedAt.slice(0, 10), json),
+  ])
   return stats
 }
 
 export async function directoryStats(db: D1Database, previous?: DirectoryStats): Promise<DirectoryStats> {
   const registryFresh = previous?.registryAt && Date.now() - Date.parse(previous.registryAt) < REGISTRY_EVERY_MS
   await ensureSchema(db)
-  const [totals, grades, versions, issues] = await db.batch([
+  const [totals, grades, versions, issues, originOpen] = await db.batch([
     db.prepare(`SELECT COUNT(*) AS listed, SUM(partial = 0) AS graded, SUM(partial) AS sign_in, SUM(partial = 0 AND issues IS NOT NULL) AS issues_base,
                        AVG(CASE WHEN partial = 0 THEN tools_count END) AS avg_tools, MAX(tools_count) AS max_tools
                 FROM servers WHERE ${LISTED}`),
@@ -76,7 +105,14 @@ export async function directoryStats(db: D1Database, previous?: DirectoryStats):
                 FROM servers s, json_each(s.issues) i
                 WHERE s.listed = 1 AND s.blocked = 0 AND s.partial = 0 AND s.issues IS NOT NULL
                 GROUP BY check_id ORDER BY n DESC LIMIT 8`),
+    // Accepts any website's requests, crossed with what the server's tools can do (see toolWrites).
+    db.prepare(`SELECT COUNT(*) AS total, SUM(s.tool_writes = 1) AS can_write, SUM(s.tool_writes = 2) AS unannotated,
+                       SUM(s.tool_writes = 0) AS read_only, SUM(s.tool_writes IS NULL) AS unknown
+                FROM servers s, json_each(s.issues) i
+                WHERE s.listed = 1 AND s.blocked = 0 AND s.partial = 0 AND s.issues IS NOT NULL
+                  AND json_extract(i.value, '$.id') = 'security.origin' AND json_extract(i.value, '$.s') = 'f'`),
   ])
+  const o = (originOpen?.results?.[0] ?? {}) as { total?: number; can_write?: number | null; unannotated?: number | null; read_only?: number | null; unknown?: number | null }
   const t = (totals?.results?.[0] ?? {}) as { listed?: number; graded?: number; sign_in?: number; issues_base?: number; avg_tools?: number | null; max_tools?: number | null }
   const gradeCounts: DirectoryStats['grades'] = { A: 0, B: 0, C: 0, D: 0, F: 0 }
   for (const r of (grades?.results ?? []) as { grade: keyof DirectoryStats['grades']; n: number }[]) if (r.grade in gradeCounts) gradeCounts[r.grade] = r.n
@@ -93,5 +129,30 @@ export async function directoryStats(db: D1Database, previous?: DirectoryStats):
     issues: ((issues?.results ?? []) as { check_id: string; title: string; n: number; failing: number }[]).map((r) => ({ id: r.check_id, title: r.title, servers: r.n, failing: r.failing })),
     registry: registryFresh ? previous!.registry : await registryStats(db),
     registryAt: registryFresh ? previous!.registryAt : new Date().toISOString(),
+    originOpen: { total: o.total ?? 0, canWrite: o.can_write ?? 0, unannotated: o.unannotated ?? 0, readOnly: o.read_only ?? 0, unknown: o.unknown ?? 0 },
   }
+}
+
+/** One day of /api/stats/history: the headline numbers from that day's last refresh. */
+export interface StatsDay {
+  day: string
+  listed: number
+  graded: number
+  signInRequired: number
+  grades: DirectoryStats['grades']
+  versions: DirectoryStats['versions']
+  issues: DirectoryStats['issues']
+  originOpen?: DirectoryStats['originOpen']
+}
+
+/** The stats history, oldest first, at most a year of it. */
+export async function statsHistory(db: D1Database): Promise<StatsDay[]> {
+  await ensureSchema(db)
+  const { results } = await db.prepare(`SELECT day, stats FROM stats_history ORDER BY day DESC LIMIT 366`).all<{ day: string; stats: string }>()
+  return results
+    .map(({ day, stats }) => {
+      const s = JSON.parse(stats) as DirectoryStats
+      return { day, listed: s.listed, graded: s.graded, signInRequired: s.signInRequired, grades: s.grades, versions: s.versions, issues: s.issues, ...(s.originOpen ? { originOpen: s.originOpen } : {}) }
+    })
+    .reverse()
 }

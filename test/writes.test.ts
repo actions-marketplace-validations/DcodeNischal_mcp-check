@@ -10,6 +10,7 @@ import { finishSignIn } from '../src/worker/oauth'
 import { consumeChallenge, createChallenge } from '../src/worker/owners'
 import { loadPrivateReport, savePrivateReport } from '../src/worker/private'
 import { nextCandidates, syncStep } from '../src/worker/registry'
+import { directoryStats, refreshStatsIfDue, statsHistory, toolWrites } from '../src/worker/stats'
 import { saveReport, serverId } from '../src/worker/store'
 
 /** Just enough of the D1 API over node:sqlite for the code under test. */
@@ -187,6 +188,12 @@ describe('daily budgets', () => {
     await inWaves(3, 4, paced.run)
     expect(paced.stats()).toEqual({ calls: 3, most: 3 })
     expect(await inWaves(0, 4, paced.run)).toEqual([])
+
+    // Each check gets its slot in the whole run, so the first slots can be kept for re-checks and
+    // checks running together take different servers.
+    const slots: number[] = []
+    await inWaves(8, 4, async (slot) => (slots.push(slot), { checked: true }))
+    expect(slots.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7])
   })
 
   it('record a run in one write (none when it did nothing), and start again each day', async () => {
@@ -351,5 +358,77 @@ describe('old alert events', () => {
     for (const at of [old, old, recent]) raw.prepare(`INSERT INTO events (server_id, type, at) VALUES ('prune-test', 'listed', ?)`).run(at)
     await pruneEvents(DB)
     expect(raw.prepare(`SELECT at FROM events WHERE server_id = 'prune-test'`).all()).toEqual([{ at: recent }])
+  })
+})
+
+describe('the check queue', () => {
+  it('a mass registration on one host doesn’t starve the rest, and picking reads the index', async () => {
+    // 100 entries on one host imported first, then 100 on 100 different hosts: the shape that left
+    // each cron run with one server to check while the queue was in import order.
+    const insert = raw.prepare(`INSERT INTO registry (url, id, host, registry_name, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)`)
+    const urls: string[] = []
+    for (let i = 0; i < 200; i++) {
+      const host = i < 100 ? 'flood.example' : `h${i}.example`
+      const url = `https://${host}/mcp/${i}`
+      urls.push(url)
+      insert.run(url, await serverId(url), host, `io.example/q${i}`, `2026-01-01T00:00:00.${String(i).padStart(3, '0')}Z`, '2026-01-01T00:00:00Z')
+    }
+    try {
+      // In import order, the next ten are all the flooding host: one server per pick.
+      const importOrder = raw.prepare(`SELECT host FROM registry WHERE status = 'pending' AND url IN (${urls.map(() => '?').join(',')}) ORDER BY attempts, first_seen_at LIMIT 10`).all(...urls) as { host: string }[]
+      expect(new Set(importOrder.map((r) => r.host)).size).toBe(1)
+
+      const picked = (await nextCandidates(DB, 4)).filter((c) => urls.includes(c.url))
+      expect(picked).toHaveLength(4)
+      expect(new Set(picked.map((c) => c.host)).size).toBe(4)
+
+      // Read in index order: no sort over the whole queue, so each pick reads a handful of rows.
+      const plan = raw.prepare(`EXPLAIN QUERY PLAN SELECT r.url FROM registry r INDEXED BY registry_queue_spread LEFT JOIN servers s ON s.id = r.id
+        WHERE r.status = 'pending' AND (r.last_attempt_at IS NULL OR r.last_attempt_at < ?) AND (s.id IS NULL OR s.blocked = 0)
+        ORDER BY r.attempts ASC, r.id ASC LIMIT 10`).all('2026-01-01T00:00:00Z') as { detail: string }[]
+      const details = plan.map((p) => p.detail).join(' | ')
+      expect(details).toMatch(/registry_queue_spread/)
+      expect(details).not.toMatch(/TEMP B-TREE FOR ORDER BY/)
+    } finally {
+      raw.prepare(`DELETE FROM registry WHERE url IN (${urls.map(() => '?').join(',')})`).run(...urls)
+    }
+  })
+})
+
+describe('what a server’s tools can do', () => {
+  const tool = (annotations?: Record<string, unknown>) => ({ name: 't', description: 'd', ...(annotations ? { annotations } : {}) })
+  it('sorts servers by their tools’ annotations, with the spec’s default for tools that don’t say', () => {
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true }), tool({ readOnlyHint: true })] })).toBe(0)
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true }), tool({ readOnlyHint: false })] })).toBe(1)
+    expect(toolWrites({ tools: [tool({ destructiveHint: true })] })).toBe(1)
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true }), tool()] })).toBe(2)
+    expect(toolWrites({ tools: [] })).toBeNull()
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true })], partial: true })).toBeNull()
+  })
+
+  it('cross with accepting any website in the stats, and each refresh keeps the day’s numbers', async () => {
+    const openOrigin = { id: 'security.origin', category: 'security' as const, title: 'Rejects requests from other websites', status: 'fail' as const, weight: 3, detail: 'accepted' }
+    const servers = [
+      { url: 'https://w1.example/mcp', tools: [tool({ destructiveHint: true })] },
+      { url: 'https://w2.example/mcp', tools: [tool()] },
+      { url: 'https://w3.example/mcp', tools: [tool({ readOnlyHint: true })] },
+    ]
+    for (const s of servers) {
+      await saveReport(DB, await serverId(s.url), s.url, report({ url: s.url, tools: s.tools, checks: [openOrigin], checkedAt: '2026-12-01T00:00:00.000Z' }), { list: true })
+    }
+    expect(raw.prepare(`SELECT tool_writes FROM servers WHERE url LIKE 'https://w%.example/mcp' ORDER BY url`).all()).toEqual([{ tool_writes: 1 }, { tool_writes: 2 }, { tool_writes: 0 }])
+
+    const stats = await directoryStats(DB)
+    expect(stats.originOpen).toMatchObject({ canWrite: 1, unannotated: 1, readOnly: 1, unknown: 0 })
+    expect(stats.originOpen!.total).toBeGreaterThanOrEqual(3)
+
+    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
+    expect(await refreshStatsIfDue(DB)).toBe(true)
+    const history = await statsHistory(DB)
+    expect(history.at(-1)).toMatchObject({ day: new Date().toISOString().slice(0, 10), listed: stats.listed, originOpen: stats.originOpen })
+    // A second refresh the same day rewrites the day's row rather than adding one.
+    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
+    await refreshStatsIfDue(DB)
+    expect((await statsHistory(DB)).length).toBe(history.length)
   })
 })

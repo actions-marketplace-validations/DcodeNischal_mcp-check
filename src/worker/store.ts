@@ -3,7 +3,7 @@
 // upload a made-up grade.
 import type { Report } from '../checks/types'
 import { toolsText } from './search'
-import { issuesOf } from './stats'
+import { issuesOf, toolWrites } from './stats'
 
 const MAX_RECEIPT_AGE_MS = 60 * 60 * 1000
 
@@ -279,6 +279,23 @@ export const MIGRATIONS: string[][] = [
     // Reports made with credentials now live in private_reports only.
     `DELETE FROM servers WHERE authenticated = 1 AND listed = 0`,
   ],
+  [
+    // The queue in hashed-id order instead of import order. Mass registrations (thousands of entries
+    // on one host) were imported back to back, so the next ten queued were all one host and each run
+    // could only check one or two servers (one per host). Hashed ids spread every host's entries
+    // through the queue. Building the index writes one row per registry entry, once.
+    `CREATE INDEX IF NOT EXISTS registry_queue_spread ON registry (status, attempts, id)`,
+    `DROP INDEX IF EXISTS registry_queue`,
+  ],
+  [
+    // What a server's tools can do, from their annotations (see toolWrites in stats.ts), so stats can
+    // cross it with other checks. Filled as servers are saved, and for older reports by the backfill.
+    `ALTER TABLE servers ADD COLUMN tool_writes INTEGER`,
+    `DELETE FROM settings WHERE key = 'backfill_done'`,
+    // One row a day of the directory-wide stats, so changes over time can be shown (about four
+    // writes a day: the day's row is rewritten at each refresh).
+    `CREATE TABLE IF NOT EXISTS stats_history (day TEXT PRIMARY KEY, stats TEXT NOT NULL)`,
+  ],
 ]
 
 async function migrate(db: D1Database) {
@@ -387,10 +404,10 @@ export async function saveReport(db: D1Database, id: string, url: string, report
   // Listing rules: never list a report made with someone's credentials (its tool list may be
   // private), never re-list a server its owner removed, and keep an existing listing on re-share.
   const row = await db
-    .prepare(`INSERT INTO servers (id, url, name, version, grade, score, era, spec_version, tools_count, partial, auth_required, authenticated, report, checked_at, created_at, updated_at, last_attempt_at, listed, failures, tools_text, issues, grading_version, registry_name, description, repository_url, website_url)
-              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?15, CASE WHEN ?16 = 1 AND ?12 = 0 THEN 1 ELSE 0 END, 0, ?17, ?18, ?19, ?21, ?22, ?23, ?24)
+    .prepare(`INSERT INTO servers (id, url, name, version, grade, score, era, spec_version, tools_count, partial, auth_required, authenticated, report, checked_at, created_at, updated_at, last_attempt_at, listed, failures, tools_text, issues, grading_version, registry_name, description, repository_url, website_url, tool_writes)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?15, CASE WHEN ?16 = 1 AND ?12 = 0 THEN 1 ELSE 0 END, 0, ?17, ?18, ?19, ?21, ?22, ?23, ?24, ?25)
               ON CONFLICT (id) DO UPDATE SET name = ?3, version = ?4, grade = ?5, score = ?6, era = ?7, spec_version = ?8,
-                tools_count = ?9, partial = ?10, auth_required = ?11, authenticated = ?12, report = ?13, checked_at = ?14, updated_at = ?15, tools_text = ?17, issues = ?18, grading_version = ?19,
+                tools_count = ?9, partial = ?10, auth_required = ?11, authenticated = ?12, report = ?13, checked_at = ?14, updated_at = ?15, tools_text = ?17, issues = ?18, grading_version = ?19, tool_writes = ?25,
                 last_attempt_at = ?15, failures = 0,
                 listed = CASE WHEN servers.blocked = 1 OR ?12 = 1 THEN 0 WHEN ?16 = 1 THEN 1 ELSE servers.listed END,
                 registry_name = CASE WHEN ?20 = 1 THEN ?21 ELSE servers.registry_name END,
@@ -407,6 +424,7 @@ export async function saveReport(db: D1Database, id: string, url: string, report
       report.tools.length, report.partial ? 1 : 0, report.auth?.required ? 1 : 0, report.authenticated ? 1 : 0,
       blob, report.checkedAt, now, opts.list ? 1 : 0, toolsText(report.tools), issuesOf(report), report.gradingVersion ?? 1,
       opts.registry ? 1 : 0, opts.registry?.registryName ?? null, opts.registry?.description ?? null, opts.registry?.repositoryUrl ?? null, opts.registry?.websiteUrl ?? null,
+      toolWrites(report),
     )
     .first<{ listed: number; blocked: number }>()
   if (row) return { listed: !!row.listed, blocked: !!row.blocked, saved: true }

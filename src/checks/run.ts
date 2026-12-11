@@ -220,10 +220,16 @@ async function probeChecks(client: McpClient): Promise<CheckResult[]> {
     const method = client.era === 'modern' ? 'server/discover' : 'tools/list'
     const foreign = await client.request(method, {}, undefined, { Origin: FOREIGN_ORIGIN })
     const s = foreign.exchange.status
+    // No answer at all (timeout, dropped connection) isn't acceptance: report it as not tested rather
+    // than as a server that accepted the foreign origin. Skipped checks don't count toward the grade.
+    if (s === undefined) {
+      out.push({ id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: 'skip', weight: 3, detail: 'Not tested: a request with a foreign Origin header got no response (it timed out or the connection failed). Run the check again.' })
+      return out
+    }
     out.push(s === 403
       ? { id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: 'pass', weight: 3, detail: 'A request with a foreign Origin header was refused with 403.' }
       // The spec says servers MUST validate Origin, so accepting a foreign one fails.
-      : { id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: s !== undefined && s >= 400 ? 'pass' : 'fail', weight: 3, detail: s !== undefined && s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : 'A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.', ...(s !== undefined && s < 400 ? { fix: 'Validate the Origin header and return 403 when it isn\'t an origin you trust.' } : {}) })
+      : { id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: s >= 400 ? 'pass' : 'fail', weight: 3, detail: s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : 'A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.', ...(s < 400 ? { fix: 'Validate the Origin header and return 403 when it isn\'t an origin you trust.' } : {}) })
   }
   return out
 }

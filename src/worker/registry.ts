@@ -252,7 +252,9 @@ export interface QueuedServer extends Candidate {
 /**
  * The next registry servers to check: never checked, or a failed attempt over an hour ago. Each is
  * on a different host, and the host checked last is avoided unless nothing else is left, so no one
- * domain gets a burst of checks.
+ * domain gets a burst of checks. They come in hashed-id order (the registry_queue_spread index),
+ * which spreads each host's entries through the queue: in import order, one host's mass
+ * registration filled every row read and left a run with one server to check.
  */
 export async function nextCandidates(db: D1Database, count: number): Promise<QueuedServer[]> {
   await ensureSchema(db)
@@ -261,10 +263,10 @@ export async function nextCandidates(db: D1Database, count: number): Promise<Que
   const { results } = await db
     .prepare(`SELECT r.url, r.id, r.host, IIF(r.contested = 1, NULL, r.registry_name) AS registry_name, r.title, IIF(r.contested = 1, NULL, r.description) AS description,
                      r.version, IIF(r.contested = 1, NULL, r.repository_url) AS repository_url, IIF(r.contested = 1, NULL, r.website_url) AS website_url, r.attempts
-              FROM registry r LEFT JOIN servers s ON s.id = r.id
+              FROM registry r INDEXED BY registry_queue_spread LEFT JOIN servers s ON s.id = r.id
               WHERE r.status = 'pending' AND (r.last_attempt_at IS NULL OR r.last_attempt_at < ?1)
                 AND (s.id IS NULL OR s.blocked = 0)
-              ORDER BY r.attempts ASC, r.first_seen_at ASC LIMIT 10`)
+              ORDER BY r.attempts ASC, r.id ASC LIMIT 10`)
     .bind(retryBefore)
     .all<{ url: string; id: string; host: string; registry_name: string; title: string | null; description: string | null; version: string | null; repository_url: string | null; website_url: string | null; attempts: number }>()
   return pickHosts(results, lastHost, count).map((row) => ({

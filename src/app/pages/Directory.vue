@@ -4,7 +4,7 @@
       <p class="font-mono text-[11px] uppercase tracking-[0.3em] text-emerald-300">Directory</p>
       <h1 id="dir-title" class="mt-4 text-4xl font-light tracking-tight md:text-5xl">Public MCP servers, graded.</h1>
       <p class="mt-4 text-base leading-relaxed text-silver">
-        Every server here was checked by MCP Check and is re-checked every week. Public servers from the
+        Every server here was checked by MCP Check and is re-checked regularly, oldest reports first (<RouterLink to="/methodology" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">how grading works</RouterLink>). Public servers from the
         <a href="https://registry.modelcontextprotocol.io" target="_blank" rel="noopener" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">official MCP Registry</a>
         are added automatically.
         Want yours listed? <RouterLink to="/" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">Check it</RouterLink>, then share it to the directory.
@@ -47,7 +47,12 @@
     <ul v-else class="mt-4 divide-y divide-white/5 rounded-2xl border border-white/10">
       <li v-for="s in servers" :key="s.id">
         <RouterLink :to="`/r/${s.id}`" class="flex items-center gap-4 px-5 py-4 transition hover:bg-white/[0.03]">
-          <span class="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-xl font-medium" :class="gradeStyle(s.grade)" :aria-label="`Grade ${s.grade}`">{{ s.grade }}</span>
+          <!-- Sign-in servers get a lock, not a coloured letter: only reachability and sign-in were graded. -->
+          <span v-if="s.partial" class="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-white/[0.04] text-silver ring-1 ring-white/15"
+                :aria-label="`Sign-in required: only reachability and sign-in were graded (${s.grade})`">
+            <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
+          </span>
+          <span v-else class="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-xl font-medium" :class="gradeStyle(s.grade)" :aria-label="`Grade ${s.grade}`">{{ s.grade }}</span>
           <span class="min-w-0 flex-1">
             <span class="flex min-w-0 items-center gap-2 text-sm text-white">
               <span class="truncate">{{ s.name || hostOf(s.url) }}</span>
@@ -59,7 +64,7 @@
           </span>
           <span class="hidden shrink-0 text-right text-xs text-silver sm:block">
             <span class="block">{{ s.auth_required ? 'Sign-in required' : `${s.tools_count} tool${s.tools_count === 1 ? '' : 's'}` }}</span>
-            <span class="block text-silver/70">{{ s.spec_version ?? '—' }} · {{ s.score }}/100{{ s.partial ? '*' : '' }}</span>
+            <span class="block text-silver/70">{{ s.partial ? `auth grade ${s.grade}` : `${s.spec_version ?? '—'} · ${s.score}/100` }}</span>
           </span>
         </RouterLink>
       </li>
@@ -70,7 +75,7 @@
       <span class="text-silver">Page {{ page }} of {{ pages }}</span>
       <button type="button" :disabled="page >= pages" class="rounded-lg border border-white/15 px-3 py-1.5 disabled:opacity-40 cursor-pointer" @click="page++">Next →</button>
     </nav>
-    <p v-if="servers.some((s) => s.partial)" class="mt-4 text-xs text-silver/70">* Partial grade: the server requires sign-in, so its tools weren't graded.</p>
+    <p v-if="servers.some((s) => s.partial)" class="mt-4 text-xs text-silver/70">Servers with a lock require sign-in, so their tools couldn't be graded. Their “auth grade” covers only whether they answer and how they handle sign-in.</p>
   </div>
 </template>
 

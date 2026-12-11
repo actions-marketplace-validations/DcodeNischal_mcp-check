@@ -4,6 +4,7 @@ import type { Category, CheckResult, Grade, Report, Status } from '../../src/che
 import { checkTarget } from '../../src/security/target'
 
 export const WEB = 'https://mcp.nischaldhakal.com.np'
+export const REPO = 'https://github.com/DcodeNischal/mcp-check'
 const GRADES: Grade[] = ['A', 'B', 'C', 'D', 'F']
 
 export interface CliOptions {
@@ -201,6 +202,7 @@ export function renderText(report: Report, o: { color: boolean; verbose: boolean
   out.push('', `  ${tone.pass(`${n.pass} passed`)} · ${tone.warn(`${n.warn} warning${n.warn === 1 ? '' : 's'}`)} · ${tone.fail(`${n.fail} failed`)}${o.verbose ? '' : dim('  (-v lists passing checks)')}`)
   const link = webLink(report.url)
   if (link) out.push(`  ${dim('On the web:')} ${link}`)
+  out.push(`  ${dim('How grading works:')} ${WEB}/methodology  ${dim('· Source and issues:')} ${REPO}`)
   out.push('')
   if (v && v.message !== 'Done.') out.push(v.exitCode === 0 ? tone.pass(safe(v.message)) : tone.fail(safe(v.message)), '')
   return out.join('\n')

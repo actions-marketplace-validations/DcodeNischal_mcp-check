@@ -34,6 +34,25 @@ describe('graded reports', () => {
     expect(r.gradingVersion).toBe(GRADING_VERSION)
   })
 
+  it('reports the origin check as not tested when the foreign-origin request gets no answer', async () => {
+    // The server answers normally, but the request carrying a foreign Origin never comes back.
+    const base = asFetch(legacyStreamableServer())
+    const dropsForeign = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new Headers(init?.headers).get('Origin')) throw new TypeError('fetch failed')
+      return base(input, init)
+    }) as typeof fetch
+    const r = await runCheck(URL_, { fetch: dropsForeign })
+    expect(r.connected).toBe(true)
+    const origin = byId(r, 'security.origin')
+    expect(origin?.status).toBe('skip')
+    expect(origin?.detail).toMatch(/^Not tested/)
+    expect(origin?.fix).toBeUndefined()
+    // Same server, same answers otherwise: not failing an untested check can only help the grade.
+    const answered = await runCheck(URL_, { fetch: base })
+    expect(byId(answered, 'security.origin')?.status).toBe('fail')
+    expect(r.score).toBeGreaterThanOrEqual(answered.score)
+  })
+
   it('fails servers two or more spec revisions behind', async () => {
     const r = await runCheck(URL_, { fetch: asFetch(legacyStreamableServer({ version: '2025-06-18' })) })
     expect(r.version).toBe('2025-06-18')

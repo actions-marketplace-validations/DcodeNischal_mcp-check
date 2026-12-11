@@ -86,7 +86,7 @@ re-checked:
 ## The directory
 
 [mcp.nischaldhakal.com.np/servers](https://mcp.nischaldhakal.com.np/servers) lists every public server
-from the official MCP Registry, plus servers people share, each re-checked weekly.
+from the official MCP Registry, plus servers people share, re-checked regularly with the oldest reports first.
 
 - **Search** by name, tool or meaning: "send email" also finds email servers that never say "send".
 - **Alerts:** every server has a [feed](https://mcp.nischaldhakal.com.np/feed.xml), and you can add a

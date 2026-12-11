@@ -10,6 +10,7 @@ const router = createRouter({
     { path: '/r/:id', component: () => import('./pages/SharedReport.vue') },
     { path: '/p/:id', component: () => import('./pages/PrivateReport.vue') },
     { path: '/servers', component: () => import('./pages/Directory.vue') },
+    { path: '/methodology', component: () => import('./pages/Methodology.vue') },
     { path: '/:rest(.*)*', component: () => import('./pages/Home.vue') },
   ],
   scrollBehavior: () => ({ top: 0 }),

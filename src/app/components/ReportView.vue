@@ -104,7 +104,9 @@ const hostname = computed(() => {
 const ERA_LABELS: Record<string, string> = { modern: 'Streamable HTTP', 'legacy-streamable': 'Streamable HTTP (sessions)', 'legacy-sse': 'HTTP+SSE (deprecated)' }
 const eraLabel = computed(() => (props.report.era ? ERA_LABELS[props.report.era] : undefined) ?? '—')
 
-const gradeStyle = computed(() => ({
+// A partial grade (sign-in needed) covers only reachability and sign-in, so it isn't coloured like a
+// full grade: the letter stays, in neutral, next to the note that explains it.
+const gradeStyle = computed(() => props.report.partial ? 'bg-white/[0.04] text-silver ring-1 ring-white/20' : ({
   A: 'bg-emerald-400/15 text-emerald-300 ring-1 ring-emerald-400/40',
   B: 'bg-lime-400/15 text-lime-300 ring-1 ring-lime-400/40',
   C: 'bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/40',

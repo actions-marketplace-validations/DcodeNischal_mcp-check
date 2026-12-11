@@ -16,7 +16,7 @@ import { checksAllowedNow, inWaves, overBudget, recordUsage, usedToday, WriteMet
 import { rateKey, targetKey, withinLimit } from './ratelimit'
 import { directoryPage, refreshSnapshotIfDue, sitemapEntries } from './directory'
 import { looksSecret } from '../security/secret-url'
-import { refreshStatsIfDue, storedStats } from './stats'
+import { refreshStatsIfDue, statsHistory, storedStats } from './stats'
 import { backfillToolsText, embedPending, searchServers } from './search'
 import { blockServer, canonicalUrl, dueForRecheck, listedIds, listServers, loadGrade, loadReport, PAGE_SIZE, recordFailure, saveReport, serverId, serverUrl, signReport, verifyReceipt } from './store'
 import { checkTarget, reserveZone } from '../security/target'
@@ -338,6 +338,19 @@ app.get('/api/stats', async (c) => {
   return res
 })
 
+// The same numbers over time: one entry a day (the day's last refresh), oldest first, up to a year.
+// Cached for an hour; reading it costs at most one row per day of history.
+app.get('/api/stats/history', async (c) => {
+  const cache = (caches as unknown as { default: Cache }).default
+  const key = new Request(new URL('/api/stats/history', c.req.url))
+  const hit = await cache.match(key)
+  if (hit) return hit
+  const days = await statsHistory(c.env.DB)
+  const res = c.json({ ok: true, days }, 200, { 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*' })
+  c.executionCtx.waitUntil(cache.put(key, res.clone()))
+  return res
+})
+
 
 // --- alerts (see src/worker/alerts.ts) ------------------------------------------------------
 
@@ -491,13 +504,17 @@ async function withMeta(env: Env, requestUrl: string, m: { title: string; descri
 // 3. reads one page of the registry while a (weekly) sync is in progress;
 // 4. runs the checks the day's pace allows, up to CHECKS_PER_RUN in waves of CHECKERS at once, each
 //    through the Checker entrypoint so every check has its own CPU budget (one run alone has 10 ms
-//    on the free plan); when the queue is empty, re-checks the listed server with the oldest report.
+//    on the free plan). The first RECHECK_SLOTS re-check the listed servers with the oldest
+//    reports; the rest take new servers from the registry queue, and re-check when it's empty.
 // Everything it writes goes through a WriteMeter; at the end the run records its checks and rows.
 //
 // 288 runs a day x 8 checks = 2,304, enough for the 2,000-a-day budget (budget.ts). The checks run in
-// waves of four, so no more than four are ever in flight, as before.
+// waves of four, so no more than four are ever in flight, as before. Re-checks get a fixed share
+// because new servers alone would otherwise take every check for as long as the queue is long,
+// leaving every existing grade to go stale.
 const CHECKERS = 4
 const CHECKS_PER_RUN = 8
+const RECHECK_SLOTS = 2
 
 async function tick(rawEnv: Env) {
   const used = await usedToday(rawEnv.DB)
@@ -544,11 +561,15 @@ async function tick(rawEnv: Env) {
       const settle = (r: Promise<{ checked: boolean; rows: number }> | { checked: boolean; rows: number }) =>
         Promise.resolve(r).catch((err) => (console.error('checker failed', String(err)), { checked: false, rows: 0 }))
       const results = checker
-        ? await inWaves(Math.min(CHECKS_PER_RUN, allowed), CHECKERS, () => settle(checker.checkNext()))
+        ? await inWaves(Math.min(CHECKS_PER_RUN, allowed), CHECKERS, async (slot) => {
+            if (slot < RECHECK_SLOTS) return settle(checker.recheckNext(slot))
+            const queued = await settle(checker.checkNext())
+            return queued.checked ? queued : settle(checker.recheckNext(slot))
+          })
         : [await settle(checkNext(env).then((checked) => ({ checked, rows: 0 })))]
       for (const r of results) meter.rows += r.rows
       checks = results.filter((r) => r.checked).length
-      if (!checks) checks = await recheck(env)
+      if (!checks && !checker) checks = (await recheckOne(env)) ? 1 : 0
     }
     await Promise.resolve(alerts).then(
       (r) => {
@@ -586,6 +607,13 @@ export class Checker extends WorkerEntrypoint<Env> {
   async checkNext(): Promise<{ checked: boolean; rows: number }> {
     const meter = new WriteMeter()
     const checked = await checkNext(meter.env(this.env))
+    return { checked, rows: meter.rows }
+  }
+
+  /** Re-check a listed server whose report is over a week old; `slot` picks which of the oldest. */
+  async recheckNext(slot = 0): Promise<{ checked: boolean; rows: number }> {
+    const meter = new WriteMeter()
+    const checked = await recheckOne(meter.env(this.env), slot)
     return { checked, rows: meter.rows }
   }
 
@@ -628,19 +656,22 @@ async function checkQueued(env: Env, candidate: QueuedServer) {
   console.log('registry check', candidate.url, ok ? report.grade : 'unreachable')
 }
 
-// Re-check one listed server whose report is over a week old. Three failures in a row unlist it.
-/** Re-check the listed server with the oldest report (over a week old). Returns how many it checked. */
-async function recheck(env: Env): Promise<number> {
+/**
+ * Re-check a listed server whose report is over a week old, oldest first. Checks running at the same
+ * time pass different slots, so each takes a different one of the oldest. Three failures in a row
+ * unlist a server. False when nothing is due.
+ */
+async function recheckOne(env: Env, slot = 0): Promise<boolean> {
   const now = Date.now()
-  const due = await dueForRecheck(env.DB, new Date(now - 7 * 86_400_000).toISOString(), new Date(now - 86_400_000).toISOString(), 1)
-  for (const server of due) {
-    const report = await runCheck(server.url, { vantage: VANTAGE, fetch: checkFetch(env) })
-    if (report.connected || report.auth) await saveReport(env.DB, server.id, server.url, report)
-    else await recordFailure(env.DB, server.id)
-    await reconfirmOwner(env.DB, server.id, server.url, checkFetch(env)).catch((err) => console.error('owner reconfirm failed', String(err)))
-    console.log('recheck', server.id, report.connected || report.auth ? report.grade : 'unreachable')
-  }
-  return due.length
+  const due = await dueForRecheck(env.DB, new Date(now - 7 * 86_400_000).toISOString(), new Date(now - 86_400_000).toISOString(), slot + 1)
+  const server = due[slot]
+  if (!server) return false
+  const report = await runCheck(server.url, { vantage: VANTAGE, fetch: checkFetch(env) })
+  if (report.connected || report.auth) await saveReport(env.DB, server.id, server.url, report)
+  else await recordFailure(env.DB, server.id)
+  await reconfirmOwner(env.DB, server.id, server.url, checkFetch(env)).catch((err) => console.error('owner reconfirm failed', String(err)))
+  console.log('recheck', server.id, report.connected || report.auth ? report.grade : 'unreachable')
+  return true
 }
 
 // Any other /api path. Registered last so it never shadows a real route.

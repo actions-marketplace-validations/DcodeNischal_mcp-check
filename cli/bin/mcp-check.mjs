@@ -1112,7 +1112,11 @@ async function probeChecks(client) {
     const method = client.era === "modern" ? "server/discover" : "tools/list";
     const foreign = await client.request(method, {}, void 0, { Origin: FOREIGN_ORIGIN });
     const s = foreign.exchange.status;
-    out.push(s === 403 ? { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: "pass", weight: 3, detail: "A request with a foreign Origin header was refused with 403." } : { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: s !== void 0 && s >= 400 ? "pass" : "fail", weight: 3, detail: s !== void 0 && s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : "A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.", ...s !== void 0 && s < 400 ? { fix: "Validate the Origin header and return 403 when it isn't an origin you trust." } : {} });
+    if (s === void 0) {
+      out.push({ id: "security.origin", category: "security", title: "Rejects requests from other websites", status: "skip", weight: 3, detail: "Not tested: a request with a foreign Origin header got no response (it timed out or the connection failed). Run the check again." });
+      return out;
+    }
+    out.push(s === 403 ? { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: "pass", weight: 3, detail: "A request with a foreign Origin header was refused with 403." } : { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: s >= 400 ? "pass" : "fail", weight: 3, detail: s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : "A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.", ...s < 400 ? { fix: "Validate the Origin header and return 403 when it isn't an origin you trust." } : {} });
   }
   return out;
 }
@@ -1166,6 +1170,7 @@ function pick(obj, keys) {
 
 // cli/src/format.ts
 var WEB = "https://mcp.nischaldhakal.com.np";
+var REPO = "https://github.com/DcodeNischal/mcp-check";
 var GRADES = ["A", "B", "C", "D", "F"];
 var USAGE = `Usage: mcp-check <url> [options]
 
@@ -1324,6 +1329,7 @@ function renderText(report, o, v) {
   out.push("", `  ${tone.pass(`${n.pass} passed`)} \xB7 ${tone.warn(`${n.warn} warning${n.warn === 1 ? "" : "s"}`)} \xB7 ${tone.fail(`${n.fail} failed`)}${o.verbose ? "" : dim("  (-v lists passing checks)")}`);
   const link = webLink(report.url);
   if (link) out.push(`  ${dim("On the web:")} ${link}`);
+  out.push(`  ${dim("How grading works:")} ${WEB}/methodology  ${dim("\xB7 Source and issues:")} ${REPO}`);
   out.push("");
   if (v && v.message !== "Done.") out.push(v.exitCode === 0 ? tone.pass(safe(v.message)) : tone.fail(safe(v.message)), "");
   return out.join("\n");
@@ -1362,7 +1368,7 @@ function renderMarkdown(report, v) {
 async function main() {
   const parsed = parseArgs(process.argv.slice(2), process.env);
   if (parsed.kind === "help") return print(USAGE, 0);
-  if (parsed.kind === "version") return print("0.1.3", 0);
+  if (parsed.kind === "version") return print("0.1.4", 0);
   if (parsed.kind === "error") return print(`${parsed.message}
 
 ${USAGE}`, 2, true);

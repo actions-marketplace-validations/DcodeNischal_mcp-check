@@ -22,8 +22,9 @@ export function badgeSvg(value: string, color: string, label = 'MCP Check'): str
 </g></svg>`
 }
 
+// A sign-in server's grade covers only reachability and sign-in, so its badge says so, in grey.
 export function gradeBadge(grade: string, score: number, partial: boolean): string {
-  return badgeSvg(`${grade} · ${score}${partial ? '*' : ''}`, COLORS[grade] ?? '#6b7280')
+  return partial ? badgeSvg(`sign-in · auth ${grade}`, '#6b7280') : badgeSvg(`${grade} · ${score}`, COLORS[grade] ?? '#6b7280')
 }
 
 export const unknownBadge = () => badgeSvg('not checked', '#6b7280')

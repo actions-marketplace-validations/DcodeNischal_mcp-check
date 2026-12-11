@@ -4,7 +4,7 @@
 // out of free quota, search falls back to keywords alone.
 import type { Report } from '../checks/types'
 import { S_COLUMNS } from './directory'
-import { issuesOf } from './stats'
+import { issuesOf, toolWrites } from './stats'
 import { GRADING_VERSION, regrade } from '../checks/grade'
 import { ensureSchema, gunzip, gzip, type DirectoryEntry } from './store'
 
@@ -187,7 +187,7 @@ export async function backfillToolsText(db: D1Database, limit = 10): Promise<num
   const done = await db.prepare(`SELECT value FROM settings WHERE key = 'backfill_done'`).first<string>('value')
   if (done === String(GRADING_VERSION)) return 0
   const { results } = await db
-    .prepare(`SELECT id, report FROM servers WHERE (tools_text IS NULL OR issues IS NULL OR grading_version < ?2) AND listed = 1 AND blocked = 0 LIMIT ?1`)
+    .prepare(`SELECT id, report FROM servers WHERE (tools_text IS NULL OR issues IS NULL OR grading_version < ?2 OR (tool_writes IS NULL AND partial = 0 AND tools_count > 0)) AND listed = 1 AND blocked = 0 LIMIT ?1`)
     .bind(limit, GRADING_VERSION)
     .all<{ id: string; report: ArrayBuffer | number[] }>()
   if (!results.length) {
@@ -200,8 +200,8 @@ export async function backfillToolsText(db: D1Database, limit = 10): Promise<num
     const stored = JSON.parse(await gunzip(bytes)) as Report
     const report = regrade(stored)
     statements.push(
-      db.prepare(`UPDATE servers SET tools_text = ?2, issues = ?3, grade = ?4, score = ?5, grading_version = ?6, report = ?7 WHERE id = ?1`)
-        .bind(row.id, toolsText(report.tools ?? []), issuesOf(report), report.grade, report.score, report.gradingVersion ?? 1, report === stored ? bytes : await gzip(JSON.stringify(report))),
+      db.prepare(`UPDATE servers SET tools_text = ?2, issues = ?3, grade = ?4, score = ?5, grading_version = ?6, report = ?7, tool_writes = ?8 WHERE id = ?1`)
+        .bind(row.id, toolsText(report.tools ?? []), issuesOf(report), report.grade, report.score, report.gradingVersion ?? 1, report === stored ? bytes : await gzip(JSON.stringify(report)), toolWrites(report)),
     )
   }
   await db.batch(statements)

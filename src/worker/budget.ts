@@ -55,13 +55,15 @@ export function checksAllowedNow(used: UsedToday, now = Date.now()): number {
 
 /**
  * Runs up to `total` checks, `size` at a time: each wave waits for the last, so no more than `size`
- * are ever in flight. Stops early when a wave checks nothing (the queue is empty).
+ * are ever in flight. Stops early when a wave checks nothing (the queue is empty). `run` gets each
+ * check's slot in the whole run (0, 1, 2, …), so concurrent checks can take different servers.
  */
-export async function inWaves<T extends { checked: boolean }>(total: number, size: number, run: () => Promise<T>): Promise<T[]> {
+export async function inWaves<T extends { checked: boolean }>(total: number, size: number, run: (slot: number) => Promise<T>): Promise<T[]> {
   const results: T[] = []
   let left = total
   while (left > 0) {
-    const wave = await Promise.all(Array.from({ length: Math.min(size, left) }, run))
+    const start = results.length
+    const wave = await Promise.all(Array.from({ length: Math.min(size, left) }, (_, k) => run(start + k)))
     results.push(...wave)
     left -= wave.length
     if (!wave.some((r) => r.checked)) break

@@ -11,7 +11,7 @@
       <div class="grid gap-4" :class="blocked ? '' : 'sm:grid-cols-2'">
         <div class="space-y-2">
           <p class="text-white">Verify ownership</p>
-          <p>Your server's page shows a verified-owner mark for as long as the line stays up (it's checked at every weekly re-check).<template v-if="!blocked"> If you removed the server, verifying lists it again.</template></p>
+          <p>Your server's page shows a verified-owner mark for as long as the line stays up (it's checked at every re-check).<template v-if="!blocked"> If you removed the server, verifying lists it again.</template></p>
           <pre class="overflow-x-auto rounded bg-black/40 p-3 font-mono text-white/90">mcp-check: verify {{ id }}</pre>
           <button type="button" :disabled="busy !== ''" class="rounded-lg border border-white/15 px-3 py-1.5 text-white hover:bg-white/5 disabled:opacity-50 cursor-pointer" @click="run('verify')">
             {{ busy === 'verify' ? 'Checking…' : 'Verify' }}
