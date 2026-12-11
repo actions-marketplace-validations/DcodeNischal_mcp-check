@@ -8,9 +8,13 @@
 //   rows included). Once it's used, background work stops until midnight UTC.
 //
 // Checks people run on the website or through the MCP server don't count: they don't write.
+//
+// Sized from a measured day (2026-11-29): about 17 rows written per background check. 2,000 checks
+// is ~34k rows, so 40k covers them plus the weekly registry import and still leaves 60% of the
+// account's 100k for the website and anything unexpected. Reads stay far under 5M at this pace.
 
-export const DAILY_CHECK_BUDGET = 600
-export const DAILY_WRITE_BUDGET = 15_000
+export const DAILY_CHECK_BUDGET = 2_000
+export const DAILY_WRITE_BUDGET = 40_000
 
 const DAY_MS = 86_400_000
 const KEY = 'budget_day'
@@ -39,14 +43,30 @@ export function overBudget(used: UsedToday): boolean {
 }
 
 /**
- * Background checks allowed right now. The day's checks are spread evenly (about one every two and
- * a half minutes), so the directory keeps moving all day instead of using the budget in one burst.
+ * Background checks allowed right now. The day's checks are spread evenly (about one every 43
+ * seconds), so the directory keeps moving all day instead of using the budget in one burst.
  */
 export function checksAllowedNow(used: UsedToday, now = Date.now()): number {
   if (overBudget(used)) return 0
   const elapsed = (now % DAY_MS) / DAY_MS
   const paced = Math.min(DAILY_CHECK_BUDGET, Math.ceil(DAILY_CHECK_BUDGET * elapsed) + 1)
   return Math.max(0, paced - used.checks)
+}
+
+/**
+ * Runs up to `total` checks, `size` at a time: each wave waits for the last, so no more than `size`
+ * are ever in flight. Stops early when a wave checks nothing (the queue is empty).
+ */
+export async function inWaves<T extends { checked: boolean }>(total: number, size: number, run: () => Promise<T>): Promise<T[]> {
+  const results: T[] = []
+  let left = total
+  while (left > 0) {
+    const wave = await Promise.all(Array.from({ length: Math.min(size, left) }, run))
+    results.push(...wave)
+    left -= wave.length
+    if (!wave.some((r) => r.checked)) break
+  }
+  return results
 }
 
 /**

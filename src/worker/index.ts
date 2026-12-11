@@ -12,7 +12,7 @@ import { consumeChallenge, createChallenge, hasProof, hasProofLine, markVerified
 import { handleMcp, OWN_MCP_URL, OWN_ORIGIN, ownProofText } from './mcp-server'
 import { claimSignIn, clientMetadata, COOKIE, finishSignIn, PENDING_TTL_S, purgeExpiredSignIns, SignInError, startSignIn } from './oauth'
 import { claimAttempt, finishAttempt, nextCandidates, syncDue, syncStep, trustedRegistryLinks, type QueuedServer } from './registry'
-import { checksAllowedNow, overBudget, recordUsage, usedToday, WriteMeter } from './budget'
+import { checksAllowedNow, inWaves, overBudget, recordUsage, usedToday, WriteMeter } from './budget'
 import { rateKey, targetKey, withinLimit } from './ratelimit'
 import { directoryPage, refreshSnapshotIfDue, sitemapEntries } from './directory'
 import { looksSecret } from '../security/secret-url'
@@ -489,11 +489,15 @@ async function withMeta(env: Env, requestUrl: string, m: { title: string; descri
 // 2. once an hour: tool text for older reports, the stats and directory snapshot when due, expired
 //    sign-ins and private links, MCP Check's own server; and once a day, old alert events;
 // 3. reads one page of the registry while a (weekly) sync is in progress;
-// 4. runs the checks the day's pace allows, up to CHECKERS at once, each through the Checker
-//    entrypoint so every check has its own CPU budget (one run alone has 10 ms on the free plan);
-//    when the queue is empty, re-checks the listed server with the oldest report instead.
+// 4. runs the checks the day's pace allows, up to CHECKS_PER_RUN in waves of CHECKERS at once, each
+//    through the Checker entrypoint so every check has its own CPU budget (one run alone has 10 ms
+//    on the free plan); when the queue is empty, re-checks the listed server with the oldest report.
 // Everything it writes goes through a WriteMeter; at the end the run records its checks and rows.
+//
+// 288 runs a day x 8 checks = 2,304, enough for the 2,000-a-day budget (budget.ts). The checks run in
+// waves of four, so no more than four are ever in flight, as before.
 const CHECKERS = 4
+const CHECKS_PER_RUN = 8
 
 async function tick(rawEnv: Env) {
   const used = await usedToday(rawEnv.DB)
@@ -537,10 +541,11 @@ async function tick(rawEnv: Env) {
     if (allowed > 0) {
       // Without the binding (tests, misconfiguration), check one server in this run instead.
       const checker = env.CHECKER
-      const runs = checker
-        ? Array.from({ length: Math.min(CHECKERS, allowed) }, () => checker.checkNext())
-        : [checkNext(env).then((checked) => ({ checked, rows: 0 }))]
-      const results = await Promise.all(runs.map((r) => Promise.resolve(r).catch((err) => (console.error('checker failed', String(err)), { checked: false, rows: 0 }))))
+      const settle = (r: Promise<{ checked: boolean; rows: number }> | { checked: boolean; rows: number }) =>
+        Promise.resolve(r).catch((err) => (console.error('checker failed', String(err)), { checked: false, rows: 0 }))
+      const results = checker
+        ? await inWaves(Math.min(CHECKS_PER_RUN, allowed), CHECKERS, () => settle(checker.checkNext()))
+        : [await settle(checkNext(env).then((checked) => ({ checked, rows: 0 })))]
       for (const r of results) meter.rows += r.rows
       checks = results.filter((r) => r.checked).length
       if (!checks) checks = await recheck(env)

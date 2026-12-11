@@ -4,7 +4,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { Report } from '../src/checks/types'
-import { checksAllowedNow, DAILY_CHECK_BUDGET, DAILY_WRITE_BUDGET, recordUsage, usedToday, WriteMeter } from '../src/worker/budget'
+import { checksAllowedNow, DAILY_CHECK_BUDGET, DAILY_WRITE_BUDGET, inWaves, recordUsage, usedToday, WriteMeter } from '../src/worker/budget'
 import { clearWebhooks, pruneEvents, subscribe } from '../src/worker/alerts'
 import { finishSignIn } from '../src/worker/oauth'
 import { consumeChallenge, createChallenge } from '../src/worker/owners'
@@ -144,13 +144,49 @@ describe('registry sync', () => {
 describe('daily budgets', () => {
   it('spread checks evenly across the day and stop at the write budget', () => {
     const at = (time: string) => Date.parse(`2026-11-24T${time}Z`)
-    expect(DAILY_CHECK_BUDGET).toBe(600)
+    expect(DAILY_CHECK_BUDGET).toBe(2_000)
+    expect(DAILY_WRITE_BUDGET).toBe(40_000)
     expect(checksAllowedNow({ checks: 0, rows: 0 }, at('00:00:00'))).toBe(1)
-    expect(checksAllowedNow({ checks: 0, rows: 0 }, at('12:00:00'))).toBe(301)
-    expect(checksAllowedNow({ checks: 301, rows: 0 }, at('12:00:00'))).toBe(0)
-    expect(checksAllowedNow({ checks: 599, rows: 0 }, at('23:59:59'))).toBe(1)
-    expect(checksAllowedNow({ checks: 600, rows: 0 }, at('23:59:59'))).toBe(0)
+    expect(checksAllowedNow({ checks: 0, rows: 0 }, at('12:00:00'))).toBe(1001)
+    expect(checksAllowedNow({ checks: 1001, rows: 0 }, at('12:00:00'))).toBe(0)
+    expect(checksAllowedNow({ checks: 1999, rows: 0 }, at('23:59:59'))).toBe(1)
+    expect(checksAllowedNow({ checks: 2000, rows: 0 }, at('23:59:59'))).toBe(0)
     expect(checksAllowedNow({ checks: 0, rows: DAILY_WRITE_BUDGET }, at('12:00:00'))).toBe(0)
+  })
+
+  it('run a cron run’s checks in waves, never more than four in flight, and stop when the queue empties', async () => {
+    // A fake checker: `queue` servers waiting; tracks how many checks run at once.
+    const fake = (queue: number) => {
+      let inFlight = 0
+      let most = 0
+      let calls = 0
+      const run = async () => {
+        calls++
+        inFlight++
+        most = Math.max(most, inFlight)
+        await new Promise((r) => setTimeout(r, 5))
+        inFlight--
+        return { checked: queue-- > 0, rows: 17 }
+      }
+      return { run, stats: () => ({ calls, most }) }
+    }
+
+    const full = fake(100)
+    const all = await inWaves(8, 4, full.run)
+    expect(all.filter((r) => r.checked)).toHaveLength(8)
+    expect(full.stats()).toEqual({ calls: 8, most: 4 })
+
+    // Two waiting: the first wave checks them, the second finds nothing, and there is no third.
+    const short = fake(2)
+    const some = await inWaves(12, 4, short.run)
+    expect(some.filter((r) => r.checked)).toHaveLength(2)
+    expect(short.stats().calls).toBe(8)
+
+    // The day's pace is the ceiling: three allowed means three, in one wave.
+    const paced = fake(100)
+    await inWaves(3, 4, paced.run)
+    expect(paced.stats()).toEqual({ calls: 3, most: 3 })
+    expect(await inWaves(0, 4, paced.run)).toEqual([])
   })
 
   it('record a run in one write (none when it did nothing), and start again each day', async () => {
