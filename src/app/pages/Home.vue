@@ -11,12 +11,38 @@
 
     <div class="mt-10 max-w-3xl">
       <CheckForm ref="form" :busy="busy" :error="error" @submit="onSubmit" @signin="onSignIn" />
-      <p v-if="!result && !busy" class="mt-6 text-xs text-silver">
+      <p v-if="!result && !busy" class="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-silver">
+        See a report:
+        <RouterLink v-for="e in EXAMPLES" :key="e.id" :to="`/r/${e.id}`" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">{{ e.name }}</RouterLink>
+      </p>
+      <p v-if="!result && !busy" class="mt-5 text-xs leading-relaxed text-silver">
         Also in your agent: add <code class="font-mono text-white/80">https://mcp.nischaldhakal.com.np/mcp</code> as an MCP server.
         In your terminal: <code class="font-mono text-white/80">npx @dcodenischal/mcp-check &lt;url&gt;</code>. And in CI as a
         <a href="https://github.com/DcodeNischal/mcp-check#github-action" target="_blank" rel="noopener" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">GitHub Action</a>.
       </p>
     </div>
+
+    <!-- Where public servers stand. Left out if the numbers can't be loaded: the checker works without them. -->
+    <section v-if="!result && !busy && stats" class="mt-20 border-t border-white/10 pt-12" aria-labelledby="standing-title">
+      <div class="flex flex-wrap items-end justify-between gap-4">
+        <h2 id="standing-title" class="max-w-xl text-balance text-2xl font-light leading-snug tracking-tight md:text-3xl">{{ stats.listed.toLocaleString() }} public servers checked so far.</h2>
+        <p class="flex gap-5 text-sm">
+          <RouterLink to="/servers" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">Browse them</RouterLink>
+          <RouterLink to="/trends" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">See trends</RouterLink>
+        </p>
+      </div>
+      <div class="mt-10 grid gap-x-16 gap-y-12 md:grid-cols-2">
+        <div>
+          <h3 class="text-sm text-silver">Grades</h3>
+          <BarList class="mt-5" :rows="gradeRows" :whole="stats.graded" />
+        </div>
+        <div>
+          <h3 class="text-sm text-silver">Most common problems</h3>
+          <BarList class="mt-5" :rows="problemRows" :whole="stats.issuesBase" />
+        </div>
+      </div>
+      <p class="mt-8 text-xs text-silver/80">Out of the {{ stats.graded.toLocaleString() }} servers that can be graded without signing in.</p>
+    </section>
 
     <div v-if="busy" class="mt-12 flex items-center gap-3 text-sm text-silver" role="status" aria-live="polite">
       <span class="h-2 w-2 animate-pulse rounded-full bg-emerald-400" aria-hidden="true"></span>
@@ -35,6 +61,7 @@
     <ReportView v-if="result && !busy" :report="result.report" :log="result.log" :target="target!">
       <template v-if="result.receipt" #actions>
         <ShareBox :key="result.report.checkedAt" :report="result.report" :receipt="result.receipt" />
+        <InstallBox v-if="result.report.connected || result.report.auth" :report="result.report" />
       </template>
     </ReportView>
   </div>
@@ -42,10 +69,25 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ApiError, checkServer, claimSignIn, startSignIn, type Exchange, type Receipt, type Report, type Target } from '../api'
+import { ApiError, checkServer, claimSignIn, getStats, startSignIn, type DirectoryStats, type Exchange, type Receipt, type Report, type Target } from '../api'
+import BarList from '../components/BarList.vue'
+import { problemName } from '../grades'
 import CheckForm from '../components/CheckForm.vue'
+import InstallBox from '../components/InstallBox.vue'
 import ReportView from '../components/ReportView.vue'
 import ShareBox from '../components/ShareBox.vue'
+
+// Well-known servers that are in the directory, so a visitor can see a report before running a check.
+const EXAMPLES = [
+  { id: '2n7zkg9w49uh', name: 'Cloudflare Docs' },
+  { id: '7qb6zbnnpnp4', name: 'Hugging Face' },
+  { id: 'ysiwusq6kzqd', name: 'Microsoft Learn' },
+]
+
+const stats = ref<DirectoryStats>()
+onMounted(() => void getStats().then((s) => (stats.value = s), () => undefined))
+const gradeRows = computed(() => (['A', 'B', 'C', 'D', 'F'] as const).map((g) => ({ label: `Grade ${g}`, value: stats.value?.grades[g] ?? 0, to: { path: '/servers', query: { grade: g, open: '1' } } })))
+const problemRows = computed(() => (stats.value?.issues ?? []).slice(0, 5).map((i) => ({ label: problemName(i), value: i.servers })))
 
 const busy = ref(false)
 const error = ref('')

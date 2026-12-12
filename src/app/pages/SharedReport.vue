@@ -27,13 +27,16 @@
         <template #actions>
           <div class="flex flex-wrap items-center gap-3">
             <RouterLink :to="{ path: '/', query: { url: report.url } }" class="rounded-lg bg-white px-4 py-2 text-sm text-black">Check again</RouterLink>
+            <RouterLink v-if="listed" :to="{ path: '/compare', query: { a: id } }" class="rounded-lg border border-white/20 px-4 py-2 text-sm text-white transition hover:border-white/50">Compare</RouterLink>
             <p class="text-xs text-silver">Re-checking and sharing updates this report and its badge.</p>
             <RouterLink v-if="listed" to="/servers" class="ml-auto rounded-full bg-emerald-400/10 px-3 py-1 text-xs text-emerald-300">In the public directory</RouterLink>
           </div>
+          <InstallBox v-if="report.connected || report.auth" :report="report" />
           <AlertsBox v-if="listed" :id="id" />
           <!-- MCP Check's own server needs no owner box: MCP Check is its verified owner. -->
           <OwnerBox v-if="(listed || blocked) && report.url !== OWN_MCP_URL" :id="id" :url="report.url" :blocked="blocked" @verified="onVerified" @removed="onRemoved" />
         </template>
+        <template v-if="history.length" #after-checks><GradeHistory :events="history" /></template>
       </ReportView>
     </template>
   </div>
@@ -42,8 +45,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { getReport, type RegistryInfo, type Report } from '../api'
+import { getReport, type HistoryEvent, type RegistryInfo, type Report } from '../api'
 import AlertsBox from '../components/AlertsBox.vue'
+import GradeHistory from '../components/GradeHistory.vue'
+import InstallBox from '../components/InstallBox.vue'
 import OwnerBox from '../components/OwnerBox.vue'
 import VerifiedTick from '../components/VerifiedTick.vue'
 import ReportView from '../components/ReportView.vue'
@@ -57,6 +62,7 @@ const id = String(route.params.id)
 const OWN_MCP_URL = 'https://mcp.nischaldhakal.com.np/mcp'
 const verifiedAt = ref<string>()
 const blocked = ref(false)
+const history = ref<HistoryEvent[]>([])
 
 function onVerified(at: string, relisted: boolean) {
   verifiedAt.value = at
@@ -84,6 +90,9 @@ onMounted(async () => {
     registry.value = found?.registry
     verifiedAt.value = found?.verifiedAt
     blocked.value = !!found?.blocked
+    history.value = found?.history ?? []
+    // The same title the server gives this page on a first load.
+    if (report.value) document.title = `${report.value.serverInfo?.title ?? report.value.serverInfo?.name ?? new URL(report.value.url).hostname}: grade ${report.value.grade} (${report.value.score}/100) · MCP Check`
     state.value = report.value ? 'ready' : 'missing'
   } catch {
     state.value = 'error'

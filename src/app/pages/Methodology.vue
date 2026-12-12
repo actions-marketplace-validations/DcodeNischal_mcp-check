@@ -63,7 +63,7 @@
         <a href="/api/stats/history" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">/api/stats/history</a>.
         The directory itself is open too, a page at a time, at
         <a href="/api/servers?page=1" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">/api/servers?page=1</a>
-        (add <span class="font-mono text-white">grade=A</span> to filter, or <span class="font-mono text-white">sort=recent</span>).
+        (add <span class="font-mono text-white">grade=A</span>, <span class="font-mono text-white">open=1</span> for no sign-in or <span class="font-mono text-white">current=1</span> for the current spec to filter, or <span class="font-mono text-white">sort=recent</span>).
       </p>
     </section>
 
@@ -119,15 +119,23 @@ const groups = [
       { id: 'tools.annotations', title: 'Tools say whether they change things', weight: 2, what: 'Every tool declares readOnlyHint or destructiveHint (a warning, never a failure).' },
       { id: 'tools.output-schema', title: 'Output schemas are valid', weight: 1, what: 'Any declared output schema is valid.' },
       { id: 'tools.size', title: 'Tool list fits in an agent’s context', weight: 1, what: 'Tool definitions up to 30 KB pass, up to 100 KB warn, larger fail.' },
-      { id: 'tools.unknown-tool', title: 'Handles calls to unknown tools', weight: 1, what: 'Calling a tool that doesn’t exist returns a clear error.' },
+      { id: 'tools.unknown-tool', title: 'Handles calls to unknown tools', weight: 1, what: 'Calling a tool that doesn’t exist returns a clear error. Not tested if the server wants sign-in or payment before any call.' },
     ],
   },
   {
     name: 'Security',
     checks: [
       { id: 'security.https', title: 'Served over HTTPS', weight: 3, what: 'The endpoint uses HTTPS. Failing holds the grade at B.' },
-      { id: 'security.origin', title: 'Rejects requests from other websites', weight: 3, what: 'A request with a foreign Origin header is refused (the spec says servers must validate Origin).' },
+      { id: 'security.origin', title: 'Rejects requests from other websites', weight: 3, what: 'A request with a foreign Origin header is refused while the same request without it works (the spec says servers must validate Origin).' },
       { id: 'security.error-leaks', title: 'Errors don’t leak internals', weight: 2, what: 'Error responses carry no stack traces or internal paths. Failing holds the grade at B.' },
+    ],
+  },
+  {
+    name: 'Speed',
+    note: 'Measured from Cloudflare’s network, or from your machine on the command line.',
+    checks: [
+      { id: 'performance.connect', title: 'Connection speed', weight: 2, what: 'Connecting in under a second passes, under three warns, slower fails. A slow connection is timed twice and the faster one counts.' },
+      { id: 'performance.list', title: 'tools/list speed', weight: 1, what: 'Same limits for listing tools, timed once.' },
     ],
   },
   {
@@ -144,7 +152,7 @@ const groups = [
 ]
 
 const sources = [
-  { path: 'src/checks/run.ts', what: 'protocol and security checks' },
+  { path: 'src/checks/run.ts', what: 'protocol, security and speed checks' },
   { path: 'src/checks/tools.ts', what: 'tool checks' },
   { path: 'src/checks/auth.ts', what: 'sign-in checks' },
   { path: 'src/checks/grade.ts', what: 'score, grade bands and the B cap' },

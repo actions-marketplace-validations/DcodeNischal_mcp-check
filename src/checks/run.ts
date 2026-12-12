@@ -63,7 +63,7 @@ export async function runCheck(rawUrl: string, opts: CheckOptions = {}): Promise
       report.auth = auth.summary
       checks.push(...auth.checks)
       checks.push(info('tools.listed', 'tools', 'Tools listed', 'This server requires sign-in. Sign in to inspect and grade its tools.'))
-      checks.push(...leakCheck(client.log), speedCheck('performance.connect', 'Connection speed', client.log[0], vantage))
+      checks.push(...leakCheck(client.log), await connectSpeedCheck(client, client.log[0], vantage))
       report.partial = true
       return finish(report, checks, started)
     }
@@ -79,7 +79,6 @@ export async function runCheck(rawUrl: string, opts: CheckOptions = {}): Promise
     const connected = conn.era === 'modern'
       ? client.log.find((e) => e.rpcMethod === 'server/discover' && e.status === 200)
       : client.log.find((e) => e.rpcMethod === 'initialize' && !e.error)
-    checks.push(speedCheck('performance.connect', 'Connection speed', connected, vantage))
 
     // Lists: only what the server says it supports (or everything, if it declares nothing).
     const caps = conn.capabilities
@@ -111,6 +110,7 @@ export async function runCheck(rawUrl: string, opts: CheckOptions = {}): Promise
 
     checks.push(...(await probeChecks(client)))
     checks.push(...leakCheck(client.log))
+    checks.push(await connectSpeedCheck(client, connected, vantage))
     checks.push(info('auth.public', 'auth', 'Sign-in', authenticated ? 'Checked with the credentials you provided.' : 'No sign-in required: anyone with the URL can use this server.'))
     return finish(report, checks, started)
   } finally {
@@ -196,6 +196,10 @@ function protocolChecks(conn: Awaited<ReturnType<McpClient['connect']>>, log: Ex
 async function probeChecks(client: McpClient): Promise<CheckResult[]> {
   const out: CheckResult[] = []
 
+  // First, while the session is fresh: some servers end it after refusing one of the calls below, and
+  // would then refuse this request whatever its Origin.
+  const origin = client.era === 'legacy-sse' ? undefined : await originCheck(client)
+
   const unknown = await client.request('mcp-check/unknown-method')
   if (unknown.error?.code === ERROR.methodNotFound) {
     out.push({ id: 'protocol.unknown-method', category: 'protocol', title: 'Rejects unknown methods properly', status: 'pass', weight: 2, detail: 'An unknown method gets JSON-RPC error -32601.' })
@@ -209,29 +213,52 @@ async function probeChecks(client: McpClient): Promise<CheckResult[]> {
   const isErrorResult = call.result?.isError === true
   if (call.error?.code === ERROR.invalidParams || isErrorResult) {
     out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'pass', weight: 1, detail: call.error ? 'Calling a tool that doesn\'t exist returns error -32602.' : 'Calling a tool that doesn\'t exist returns an isError result.' })
+  } else if (!call.result && REFUSED_FIRST[call.exchange.status ?? 0]) {
+    out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'skip', weight: 1, detail: `Not tested: ${REFUSED_FIRST[call.exchange.status ?? 0]}, so the call was refused (HTTP ${call.exchange.status}) before its name was looked at.` })
   } else if (call.error) {
     out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'warn', weight: 1, detail: `Calling a tool that doesn't exist returns error ${call.error.code} (the spec uses -32602).`, fix: 'Return -32602 for unknown tool names.' })
   } else {
     out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'fail', weight: 1, detail: call.result ? 'Calling a tool that doesn\'t exist "succeeded".' : `Calling a tool that doesn't exist got ${describeExchange(call.exchange)}.`, fix: 'Return a JSON-RPC error -32602 for unknown tool names.' })
   }
 
-  // Servers MUST reject requests from foreign web origins (protects against DNS rebinding).
-  if (client.era !== 'legacy-sse') {
-    const method = client.era === 'modern' ? 'server/discover' : 'tools/list'
-    const foreign = await client.request(method, {}, undefined, { Origin: FOREIGN_ORIGIN })
-    const s = foreign.exchange.status
-    // No answer at all (timeout, dropped connection) isn't acceptance: report it as not tested rather
-    // than as a server that accepted the foreign origin. Skipped checks don't count toward the grade.
-    if (s === undefined) {
-      out.push({ id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: 'skip', weight: 3, detail: 'Not tested: a request with a foreign Origin header got no response (it timed out or the connection failed). Run the check again.' })
-      return out
-    }
-    out.push(s === 403
-      ? { id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: 'pass', weight: 3, detail: 'A request with a foreign Origin header was refused with 403.' }
-      // The spec says servers MUST validate Origin, so accepting a foreign one fails.
-      : { id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: s >= 400 ? 'pass' : 'fail', weight: 3, detail: s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : 'A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.', ...(s < 400 ? { fix: 'Validate the Origin header and return 403 when it isn\'t an origin you trust.' } : {}) })
-  }
+  if (origin) out.push(origin)
   return out
+}
+
+/** Refusals that say nothing about how a server treats an unknown tool name. */
+const REFUSED_FIRST: Record<number, string> = {
+  401: 'this server lists its tools openly but needs sign-in to call one',
+  402: 'this server lists its tools openly but needs payment to call one',
+  403: 'this server lists its tools openly but doesn\'t let everyone call them',
+  429: 'the server was limiting requests',
+}
+
+/**
+ * Servers MUST reject requests from foreign web origins (it protects against DNS rebinding), with 403.
+ * Any other refusal could have another cause: a lost session answers 404, a rate limit 429. So the same
+ * request is sent again without the Origin, and once more with it: only a server that answers the first
+ * and refuses the second is refusing the origin.
+ */
+async function originCheck(client: McpClient): Promise<CheckResult> {
+  const base = { id: 'security.origin', category: 'security' as const, title: 'Rejects requests from other websites', weight: 3 }
+  const ask = async (headers: Record<string, string> = {}) => (await client.request(client.era === 'modern' ? 'server/discover' : 'tools/list', {}, undefined, headers)).exchange.status
+  const foreign = { Origin: FOREIGN_ORIGIN }
+  // Not tested rather than failed: skipped checks don't count toward the grade.
+  const untested = (why: string): CheckResult => ({ ...base, status: 'skip', detail: `Not tested: ${why} Run the check again.` })
+  const silent = 'a request with a foreign Origin header got no response (it timed out or the connection failed).'
+
+  let status = await ask(foreign)
+  if (status === undefined) return untested(silent)
+  if (status >= 400 && status !== 403) {
+    const plain = await ask()
+    if (plain === undefined || plain >= 400) return untested(`a request with a foreign Origin header was refused (HTTP ${status}), but the same request without it failed too (${plain === undefined ? 'no response' : `HTTP ${plain}`}).`)
+    status = await ask(foreign)
+    if (status === undefined) return untested(silent)
+  }
+  if (status === 403) return { ...base, status: 'pass', detail: 'A request with a foreign Origin header was refused with 403.' }
+  if (status >= 400) return { ...base, status: 'pass', detail: `A request with a foreign Origin header was refused (HTTP ${status}), and the same request without it was answered.` }
+  // The spec says servers MUST validate Origin, so accepting a foreign one fails.
+  return { ...base, status: 'fail', detail: 'A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.', fix: 'Validate the Origin header and return 403 when it isn\'t an origin you trust.' }
 }
 
 // --- security & speed ------------------------------------------------------------------
@@ -263,10 +290,30 @@ function leakCheck(log: Exchange[]): CheckResult[] {
     : { id: 'security.error-leaks', category: 'security', title: 'Errors don\'t leak internals', status: 'pass', weight: 2, detail: `${texts.length} error response${texts.length === 1 ? '' : 's'} checked; none expose stack traces or file paths.` }]
 }
 
+/** Anything slower than this doesn't pass. */
+const SLOW_MS = 1000
+
+/**
+ * A slow connection is timed twice and the faster one counts, so a single slow moment doesn't change the
+ * grade. The second only counts if the server gave the same kind of answer: a quick refusal isn't speed.
+ * Runs after the other checks, because connecting again can end the session they use.
+ */
+async function connectSpeedCheck(client: McpClient, first: Exchange | undefined, vantage: string): Promise<CheckResult> {
+  const check = speedCheck('performance.connect', 'Connection speed', first, vantage)
+  if (!first || first.status === undefined || first.ms < SLOW_MS) return check
+  const again = (await client.connectAgain())?.exchange
+  if (!again || again.error || again.status !== first.status || hasResult(again) !== hasResult(first)) return check
+  const best = again.ms < first.ms ? again : first
+  const other = best === again ? first : again
+  return { ...speedCheck('performance.connect', 'Connection speed', best, vantage), detail: `${best.ms} ms, measured from ${vantage}. The faster of two tries; the other took ${other.ms} ms.` }
+}
+
+const hasResult = (e: Exchange) => e.messages.some((m) => isObject(m) && 'result' in m)
+
 function speedCheck(id: string, title: string, exchange: Exchange | undefined, vantage: string): CheckResult {
   if (!exchange || exchange.status === undefined) return info(id, 'performance', title, 'Not measured.')
   const ms = exchange.ms
-  const status: Status = ms < 1000 ? 'pass' : ms < 3000 ? 'warn' : 'fail'
+  const status: Status = ms < SLOW_MS ? 'pass' : ms < 3000 ? 'warn' : 'fail'
   return { id, category: 'performance', title, status, weight: id === 'performance.connect' ? 2 : 1, detail: `${ms} ms, measured from ${vantage}.`, ...(status !== 'pass' ? { fix: 'Responses over a second slow down every agent turn that uses this server.' } : {}) }
 }
 

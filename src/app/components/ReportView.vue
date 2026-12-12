@@ -30,30 +30,49 @@
     <p v-if="report.error" role="alert" class="mt-4 rounded-xl border border-rose-400/30 bg-rose-400/[0.06] px-5 py-4 text-sm text-rose-200">{{ report.error }}</p>
 
     <!-- Tabs -->
-    <div role="tablist" aria-label="Report sections" class="mt-8 flex gap-1 overflow-x-auto border-b border-white/10">
+    <div role="tablist" aria-label="Report sections" class="mt-8 flex gap-1 overflow-x-auto overflow-y-hidden shadow-[inset_0_-1px_0_rgb(255_255_255/0.1)]">
       <button v-for="t in tabs" :id="`tab-${t.id}`" :key="t.id" role="tab" type="button" :aria-selected="tab === t.id" :aria-controls="`panel-${t.id}`"
-              class="-mb-px whitespace-nowrap border-b-2 px-4 py-2.5 text-sm transition cursor-pointer"
+              class="whitespace-nowrap border-b-2 px-4 py-2.5 text-sm transition cursor-pointer"
               :class="tab === t.id ? 'border-white text-white' : 'border-transparent text-silver hover:text-white'"
               @click="tab = t.id">
         {{ t.label }}<span v-if="t.count !== undefined" class="ml-1.5 font-mono text-xs text-silver">{{ t.count }}</span>
       </button>
     </div>
 
-    <div v-show="tab === 'checks'" id="panel-checks" role="tabpanel" aria-labelledby="tab-checks" class="mt-6 space-y-8">
-      <div v-for="group in groups" :key="group.category">
-        <h3 class="text-[11px] font-mono uppercase tracking-[0.25em] text-silver">{{ group.label }}</h3>
-        <ul class="mt-3 divide-y divide-white/5 rounded-xl border border-white/10">
-          <li v-for="c in group.checks" :key="c.id" class="flex gap-4 px-5 py-4">
-            <span class="mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full text-[11px] font-bold" :class="statusStyle[c.status]" :aria-label="c.status">{{ statusIcon[c.status] }}</span>
-            <div class="min-w-0">
-              <p class="text-sm text-white">{{ c.title }}</p>
-              <p class="mt-1 text-sm leading-relaxed text-silver break-words">{{ c.detail }}</p>
-              <p v-if="c.fix" class="mt-2 text-sm leading-relaxed text-white/80"><span class="font-mono text-[11px] uppercase tracking-widest text-emerald-300">Fix</span> {{ c.fix }}</p>
-            </div>
-          </li>
+    <div v-show="tab === 'checks'" id="panel-checks" role="tabpanel" aria-labelledby="tab-checks" class="mt-6">
+      <!-- What to fix, from every category, before anything that's fine. -->
+      <template v-if="toFix.length">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <h3 class="text-lg font-light text-white">{{ toFix.length === 1 ? 'One thing to fix' : `${toFix.length} things to fix` }}<span v-if="toFix.length > 1" class="ml-2 text-sm text-silver">most important first</span></h3>
+          <button type="button" class="rounded-lg border border-white/20 px-3 py-2 text-xs text-white transition hover:border-white/50 cursor-pointer" title="A prompt listing every problem and its fix, for Claude Code, Cursor or any coding agent" @click="copy(fixPrompt(report))">
+            <span aria-live="polite">{{ copied ? 'Copied: paste it into your agent' : blocked ? 'Copying was blocked by the browser' : 'Copy fixes for your agent' }}</span>
+          </button>
+        </div>
+        <ul class="mt-4 divide-y divide-white/5 rounded-xl border border-white/10">
+          <CheckRow v-for="c in toFix" :key="c.id" :check="c" :category="CATEGORY_LABELS[c.category]" />
         </ul>
-      </div>
-      <p class="text-xs text-silver/80">Checked in {{ (report.durationMs / 1000).toFixed(1) }}s · {{ new Date(report.checkedAt).toLocaleString() }}</p>
+      </template>
+      <p v-else-if="report.connected" class="flex items-center gap-3 text-lg font-light text-white">
+        <span class="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-emerald-400/15 text-xs font-bold text-emerald-300" aria-hidden="true">✓</span>
+        Nothing to fix
+      </p>
+
+      <details v-if="groups.length" class="group mt-8" :open="!toFix.length">
+        <summary class="cursor-pointer list-none text-sm text-silver transition hover:text-white">
+          <span class="inline-block transition group-open:rotate-90" aria-hidden="true">›</span>
+          {{ passed }} check{{ passed === 1 ? '' : 's' }} passed<template v-if="rest.length > passed">, {{ rest.length - passed }} not graded</template>
+        </summary>
+        <div class="mt-6 space-y-8">
+          <div v-for="group in groups" :key="group.category">
+            <h4 class="text-[11px] font-mono uppercase tracking-[0.25em] text-silver">{{ group.label }}</h4>
+            <ul class="mt-3 divide-y divide-white/5 rounded-xl border border-white/10">
+              <CheckRow v-for="c in group.checks" :key="c.id" :check="c" />
+            </ul>
+          </div>
+        </div>
+      </details>
+      <slot name="after-checks" />
+      <p class="mt-8 text-xs text-silver/80">Checked in {{ (report.durationMs / 1000).toFixed(1) }}s · {{ new Date(report.checkedAt).toLocaleString() }}</p>
     </div>
 
     <div v-show="tab === 'tools'" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" class="mt-6">
@@ -87,6 +106,10 @@
 import VerifiedTick from './VerifiedTick.vue'
 import { computed, ref } from 'vue'
 import type { Exchange, Report, Target } from '../api'
+import { useCopy } from '../copy'
+import { fixPrompt, problems } from '../fixes'
+import { gradeStyle as styleOf } from '../grades'
+import CheckRow from './CheckRow.vue'
 import RawLog from './RawLog.vue'
 import ToolsPanel from './ToolsPanel.vue'
 
@@ -104,41 +127,27 @@ const hostname = computed(() => {
 const ERA_LABELS: Record<string, string> = { modern: 'Streamable HTTP', 'legacy-streamable': 'Streamable HTTP (sessions)', 'legacy-sse': 'HTTP+SSE (deprecated)' }
 const eraLabel = computed(() => (props.report.era ? ERA_LABELS[props.report.era] : undefined) ?? '—')
 
-// A partial grade (sign-in needed) covers only reachability and sign-in, so it isn't coloured like a
-// full grade: the letter stays, in neutral, next to the note that explains it.
-const gradeStyle = computed(() => props.report.partial ? 'bg-white/[0.04] text-silver ring-1 ring-white/20' : ({
-  A: 'bg-emerald-400/15 text-emerald-300 ring-1 ring-emerald-400/40',
-  B: 'bg-lime-400/15 text-lime-300 ring-1 ring-lime-400/40',
-  C: 'bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/40',
-  D: 'bg-orange-400/15 text-orange-300 ring-1 ring-orange-400/40',
-  F: 'bg-rose-400/15 text-rose-300 ring-1 ring-rose-400/40',
-})[props.report.grade])
-
-const statusIcon = { pass: '✓', warn: '!', fail: '✕', info: 'i', skip: '–' } as const
-const statusStyle = {
-  pass: 'bg-emerald-400/15 text-emerald-300',
-  warn: 'bg-amber-400/15 text-amber-300',
-  fail: 'bg-rose-400/15 text-rose-300',
-  info: 'bg-white/10 text-silver',
-  skip: 'bg-white/5 text-silver/70',
-} as const
+const gradeStyle = computed(() => styleOf(props.report.grade, { partial: !!props.report.partial, ring: true }))
 
 const CATEGORY_LABELS = { protocol: 'Protocol', tools: 'Tools', auth: 'Authentication', security: 'Security', performance: 'Speed' } as const
-const ORDER = { fail: 0, warn: 1, pass: 2, info: 3, skip: 4 } as const
+const ORDER = { pass: 0, info: 1, skip: 2 } as const
 
+const { copied, blocked, copy } = useCopy()
+const toFix = computed(() => problems(props.report))
+const rest = computed(() => props.report.checks.filter((c): c is typeof c & { status: keyof typeof ORDER } => c.status in ORDER))
+const passed = computed(() => rest.value.filter((c) => c.status === 'pass').length)
 const groups = computed(() =>
   (Object.keys(CATEGORY_LABELS) as (keyof typeof CATEGORY_LABELS)[])
     .map((category) => ({
       category,
       label: CATEGORY_LABELS[category],
-      // Problems first, so the fixes are the first thing you read.
-      checks: props.report.checks.filter((c) => c.category === category).sort((a, b) => ORDER[a.status] - ORDER[b.status]),
+      checks: rest.value.filter((c) => c.category === category).sort((a, b) => ORDER[a.status] - ORDER[b.status]),
     }))
     .filter((g) => g.checks.length),
 )
 
 const tabs = computed(() => [
-  { id: 'checks' as const, label: 'Checks', count: props.report.checks.filter((c) => c.status === 'fail' || c.status === 'warn').length || undefined },
+  { id: 'checks' as const, label: 'Checks', count: toFix.value.length || undefined },
   { id: 'tools' as const, label: 'Tools', count: props.report.tools.length },
   { id: 'more' as const, label: 'Prompts & resources', count: props.report.prompts.length + props.report.resources.length + props.report.resourceTemplates.length },
   { id: 'log' as const, label: 'Raw log', count: props.log.length },

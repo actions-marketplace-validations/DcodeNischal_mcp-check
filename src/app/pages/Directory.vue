@@ -31,16 +31,23 @@
         </select>
       </label>
     </form>
+    <div v-if="offered.length" class="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Show only servers that">
+      <button v-for="f in offered" :key="f" type="button" :aria-pressed="filters.includes(f)" :title="FILTER_LABELS[f].title"
+              class="rounded-full border px-3 py-1.5 text-xs transition cursor-pointer"
+              :class="filters.includes(f) ? 'border-white bg-white text-black' : 'border-white/15 text-silver hover:border-white/40 hover:text-white'"
+              @click="toggleFilter(f)">{{ FILTER_LABELS[f].label }}</button>
+    </div>
 
     <p class="mt-6 text-xs text-silver" aria-live="polite">
-      <template v-if="state === 'ready'">{{ total }} server{{ total === 1 ? '' : 's' }}<template v-if="q || grade"> found</template></template>
+      <template v-if="state === 'ready'">{{ total.toLocaleString() }} server{{ total === 1 ? '' : 's' }}<template v-if="narrowed"> found</template></template>
       <template v-else-if="state === 'loading'">Loading…</template>
     </p>
 
     <p v-if="state === 'error'" role="alert" class="mt-4 text-sm text-rose-300">The directory couldn't be loaded. Please try again.</p>
 
     <div v-else-if="state === 'ready' && !servers.length" class="mt-6 rounded-2xl border border-white/10 bg-white/[0.02] p-8 text-center">
-      <p class="text-white">{{ q || grade ? 'No servers match.' : 'No servers listed yet.' }}</p>
+      <p class="text-white">{{ narrowed ? 'No servers match.' : 'No servers listed yet.' }}</p>
+      <button v-if="grade || filters.length" type="button" class="mt-4 mr-2 rounded-lg border border-white/20 px-4 py-2 text-sm text-white transition hover:border-white/50 cursor-pointer" @click="clearFilters">Clear filters</button>
       <RouterLink to="/" class="mt-4 inline-block rounded-lg bg-white px-4 py-2 text-sm text-black">Check a server</RouterLink>
     </div>
 
@@ -72,7 +79,7 @@
 
     <nav v-if="pages > 1" class="mt-6 flex items-center justify-between text-sm" aria-label="Pages">
       <button type="button" :disabled="page <= 1" class="rounded-lg border border-white/15 px-3 py-1.5 disabled:opacity-40 cursor-pointer" @click="page--">← Previous</button>
-      <span class="text-silver">Page {{ page }} of {{ pages }}</span>
+      <span class="text-silver">Page {{ page.toLocaleString() }} of {{ pages.toLocaleString() }}</span>
       <button type="button" :disabled="page >= pages" class="rounded-lg border border-white/15 px-3 py-1.5 disabled:opacity-40 cursor-pointer" @click="page++">Next →</button>
     </nav>
     <p v-if="servers.some((s) => s.partial)" class="mt-4 text-xs text-silver/70">Servers with a lock require sign-in, so their tools couldn't be graded. Their “auth grade” covers only whether they answer and how they handle sign-in.</p>
@@ -82,7 +89,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { listServers, type DirectoryEntry } from '../api'
+import { listServers, type DirectoryEntry, type Filter } from '../api'
+import { gradeStyle } from '../grades'
 import VerifiedTick from '../components/VerifiedTick.vue'
 
 const route = useRoute()
@@ -91,6 +99,18 @@ const q = ref(String(route.query.q ?? ''))
 const grade = ref(/^[ABCDF]$/.test(String(route.query.grade ?? '')) ? String(route.query.grade) : '')
 // '' means the default order: best match while searching, best grade otherwise.
 const sort = ref(route.query.sort === 'recent' || route.query.sort === 'grade' ? String(route.query.sort) : '')
+const FILTER_LABELS: Record<Filter, { label: string; title: string }> = {
+  open: { label: 'No sign-in', title: 'Works without an account' },
+  current: { label: 'Current spec', title: 'Speaks the newest version of MCP' },
+  readonly: { label: 'Read-only', title: 'Every tool says it only reads and never changes anything' },
+  verified: { label: 'Verified owner', title: 'The owner proved control of the domain' },
+}
+const ALL_FILTERS = Object.keys(FILTER_LABELS) as Filter[]
+const filters = ref<Filter[]>(ALL_FILTERS.filter((f) => route.query[f] === '1'))
+/** The filters the directory can answer right now, and any a link switched on. */
+const available = ref<Filter[]>([])
+const offered = computed(() => ALL_FILTERS.filter((f) => available.value.includes(f) || filters.value.includes(f)))
+const narrowed = computed(() => !!(q.value || grade.value || filters.value.length))
 const searching = computed(() => q.value.trim() !== '')
 const page = ref(Math.max(1, Number(route.query.page) || 1))
 const servers = ref<DirectoryEntry[]>([])
@@ -104,13 +124,15 @@ async function load() {
   const ticket = ++latest
   state.value = 'loading'
   // Keep the filters in the address bar so a filtered view can be shared or bookmarked.
-  router.replace({ query: { ...(q.value ? { q: q.value } : {}), ...(grade.value ? { grade: grade.value } : {}), ...(sort.value ? { sort: sort.value } : {}), ...(page.value > 1 ? { page: String(page.value) } : {}) } })
+  const on = Object.fromEntries(filters.value.map((f) => [f, '1']))
+  router.replace({ query: { ...(q.value ? { q: q.value } : {}), ...(grade.value ? { grade: grade.value } : {}), ...on, ...(sort.value ? { sort: sort.value } : {}), ...(page.value > 1 ? { page: String(page.value) } : {}) } })
   try {
-    const res = await listServers({ q: q.value.trim(), grade: grade.value, sort: sort.value, page: page.value })
+    const res = await listServers({ q: q.value.trim(), grade: grade.value, sort: sort.value, page: page.value, ...on })
     if (ticket !== latest) return
     servers.value = res.servers
     total.value = res.total
     pageSize.value = res.pageSize
+    available.value = res.filters
     state.value = 'ready'
   } catch {
     if (ticket === latest) state.value = 'error'
@@ -119,6 +141,17 @@ async function load() {
 
 function setGrade(g: string) {
   grade.value = g
+  page.value = 1
+}
+
+function toggleFilter(f: Filter) {
+  filters.value = filters.value.includes(f) ? filters.value.filter((x) => x !== f) : [...filters.value, f]
+  page.value = 1
+}
+
+function clearFilters() {
+  grade.value = ''
+  filters.value = []
   page.value = 1
 }
 
@@ -132,7 +165,12 @@ watch(q, () => {
     void load()
   }, 250)
 })
-watch([grade, sort, page], () => void load())
+watch([grade, filters, sort], () => void load())
+// A new page starts at its top; the list is long enough to leave you at the bottom of it otherwise.
+watch(page, () => {
+  void load()
+  window.scrollTo({ top: 0 })
+})
 onMounted(load)
 
 const hostOf = (u: string) => {
@@ -142,12 +180,4 @@ const hostOf = (u: string) => {
     return u
   }
 }
-const gradeStyle = (g: string) =>
-  ({
-    A: 'bg-emerald-400/15 text-emerald-300',
-    B: 'bg-lime-400/15 text-lime-300',
-    C: 'bg-amber-400/15 text-amber-300',
-    D: 'bg-orange-400/15 text-orange-300',
-    F: 'bg-rose-400/15 text-rose-300',
-  })[g] ?? 'bg-white/10 text-white'
 </script>

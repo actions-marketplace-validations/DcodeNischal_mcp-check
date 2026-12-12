@@ -296,7 +296,25 @@ export const MIGRATIONS: string[][] = [
     // writes a day: the day's row is rewritten at each refresh).
     `CREATE TABLE IF NOT EXISTS stats_history (day TEXT PRIMARY KEY, stats TEXT NOT NULL)`,
   ],
+  [
+    // Grading rules 3 change only some servers' grades (see touchedByRules3). A change of rules isn't
+    // an event, but for every other server a new grade is still a real change worth an alert.
+    `DROP TRIGGER IF EXISTS servers_event_grade`,
+    `CREATE TRIGGER servers_event_grade AFTER UPDATE OF grade ON servers
+      WHEN old.listed = 1 AND new.listed = 1 AND old.grade IS NOT new.grade
+        AND (old.grading_version = new.grading_version OR (old.grading_version = 2 AND new.grading_version = 3 AND NOT (${touchedByRules3('old')}))) BEGIN
+      INSERT INTO events (server_id, type, grade, prev_grade, score, prev_score, at) VALUES (new.id, 'grade_changed', new.grade, old.grade, new.score, old.score, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    END`,
+  ],
 ]
+
+/**
+ * Servers whose stored grade the third grading rules might change: fully graded, and either failing on
+ * unknown tools or passing on Origin (both can have been a refusal for another reason).
+ */
+export function touchedByRules3(row: string): string {
+  return `${row}.partial = 0 AND (instr(coalesce(${row}.issues, ''), '"id":"security.origin"') = 0 OR instr(coalesce(${row}.issues, ''), '"id":"tools.unknown-tool","t":"Handles calls to unknown tools","s":"f"') > 0)`
+}
 
 async function migrate(db: D1Database) {
   const current = Number((await db.prepare(`SELECT value FROM settings WHERE key = 'schema_version'`).first<string>('value')) ?? 0)

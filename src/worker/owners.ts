@@ -1,6 +1,6 @@
 // Server owners prove they control a server's domain by serving a line of text at
 // https://<domain>/.well-known/mcp-check.txt. "mcp-check: verify <id>" marks them as the verified
-// owner (re-confirmed at every weekly re-check) and, if they had removed the server, lists it again;
+// owner (re-confirmed at every re-check) and, if they had removed the server, lists it again;
 // "mcp-check: remove <id>" takes the server out of the directory until they verify.
 import { USER_AGENT } from '../mcp/wire'
 import { checkTarget } from '../security/target'
@@ -90,7 +90,7 @@ export async function consumeChallenge(db: D1Database, serverId: string, nonce: 
   return meta.changes > 0
 }
 
-/** At a weekly re-check: keep the verified mark only while the proof is still served. */
+/** At a re-check: keep the verified mark only while the proof is still served. */
 export async function reconfirmOwner(db: D1Database, id: string, serverUrl: string, fetchImpl: typeof fetch = fetch): Promise<void> {
   const verified = await db.prepare(`SELECT owner_verified_at FROM servers WHERE id = ?1`).bind(id).first<string | null>('owner_verified_at')
   if (!verified) return

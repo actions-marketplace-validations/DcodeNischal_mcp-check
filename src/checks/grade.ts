@@ -4,8 +4,11 @@ import type { CheckResult, Grade, Report } from './types'
  * Bumped whenever the grading rules change, so stored reports can be regraded (see regrade).
  * 2: a missing Origin check fails (weight 3), spec versions two or more revisions old fail, and
  *    serious security failures cap the grade at B.
+ * 3: refusals with another likely cause don't count: calls to an unknown tool refused for sign-in,
+ *    payment or rate limits, and foreign-Origin requests refused because the session was lost or the
+ *    server was limiting requests.
  */
-export const GRADING_VERSION = 2
+export const GRADING_VERSION = 3
 
 const POINTS = { pass: 1, warn: 0.5, fail: 0 } as const
 
@@ -45,12 +48,26 @@ export const OLD_SPEC_VERSIONS = new Set(['2025-06-18', '2025-03-26'])
 
 /** Bring a report graded under earlier rules up to the current ones. */
 export function regrade(report: Report): Report {
-  if ((report.gradingVersion ?? 1) >= GRADING_VERSION) return report
-  const checks = report.checks.map((c): CheckResult => {
-    if (c.id === 'security.origin') return { ...c, weight: 3, status: c.status === 'warn' ? 'fail' : c.status }
-    if (c.id === 'protocol.era' && c.status === 'warn' && report.version && OLD_SPEC_VERSIONS.has(report.version)) return { ...c, status: 'fail' }
-    return c
-  })
+  const from = report.gradingVersion ?? 1
+  if (from >= GRADING_VERSION) return report
+  let checks = report.checks
+  if (from < 2) {
+    checks = checks.map((c): CheckResult => {
+      if (c.id === 'security.origin') return { ...c, weight: 3, status: c.status === 'warn' ? 'fail' : c.status }
+      if (c.id === 'protocol.era' && c.status === 'warn' && report.version && OLD_SPEC_VERSIONS.has(report.version)) return { ...c, status: 'fail' }
+      return c
+    })
+  }
+  if (from < 3) {
+    checks = checks.map((c): CheckResult => {
+      const { fix: _fix, ...found } = c
+      const refused = c.id === 'tools.unknown-tool' && c.status === 'fail' && / got HTTP (401|402|403|429)\b/.exec(c.detail)
+      if (refused) return { ...found, status: 'skip', detail: `Not tested: the call was refused (HTTP ${refused[1]}) before its name was looked at.` }
+      const unclear = c.id === 'security.origin' && c.status === 'pass' && /\(HTTP (404|429)\)/.exec(c.detail)
+      if (unclear) return { ...found, status: 'skip', detail: `Not tested: a request with a foreign Origin header got HTTP ${unclear[1]}, which can have other causes. Run the check again.` }
+      return c
+    })
+  }
   const { gradeCap: _old, ...rest } = report
   const g = gradeChecks(checks)
   return { ...rest, checks, score: g.score, grade: g.grade, ...(g.gradeCap ? { gradeCap: g.gradeCap } : {}), gradingVersion: GRADING_VERSION }

@@ -1,8 +1,10 @@
 import type { CallOutcome } from '../checks/call'
 import type { Report } from '../checks/types'
 import type { Exchange } from '../mcp/types'
+import type { Filter } from '../worker/directory'
+import type { DirectoryStats, StatsDay } from '../worker/stats'
 
-export type { Report, Exchange, CallOutcome }
+export type { Report, Exchange, CallOutcome, Filter, DirectoryStats, StatsDay }
 
 export class ApiError extends Error {
   constructor(message: string, readonly code: string) {
@@ -66,6 +68,16 @@ export interface RegistryInfo {
   websiteUrl: string | null
 }
 
+/** When the server was listed, changed grade or stopped answering, newest first. */
+export interface HistoryEvent {
+  type: 'listed' | 'grade_changed' | 'unreachable'
+  at: string
+  grade: string | null
+  previousGrade: string | null
+  score: number | null
+  previousScore: number | null
+}
+
 export interface StoredReport {
   report: Report
   listed: boolean
@@ -73,6 +85,7 @@ export interface StoredReport {
   /** When the owner last proved control of the domain, if they have. */
   verifiedAt?: string
   registry?: RegistryInfo
+  history: HistoryEvent[]
 }
 
 export async function getReport(id: string): Promise<StoredReport | null> {
@@ -80,7 +93,7 @@ export async function getReport(id: string): Promise<StoredReport | null> {
   if (res.status === 404) return null
   const data = (await res.json().catch(() => null)) as ({ ok?: boolean } & Partial<StoredReport>) | null
   if (!res.ok || !data?.report) throw new ApiError('This report could not be loaded.', 'server')
-  return { report: data.report, listed: !!data.listed, blocked: !!data.blocked, ...(data.verifiedAt ? { verifiedAt: data.verifiedAt } : {}), ...(data.registry ? { registry: data.registry } : {}) }
+  return { report: data.report, listed: !!data.listed, blocked: !!data.blocked, ...(data.verifiedAt ? { verifiedAt: data.verifiedAt } : {}), ...(data.registry ? { registry: data.registry } : {}), history: data.history ?? [] }
 }
 
 export interface DirectoryEntry {
@@ -101,16 +114,28 @@ export interface DirectoryEntry {
   match?: string
 }
 
-export async function listServers(params: { q?: string; grade?: string; sort?: string; page?: number }) {
+export async function listServers(params: { q?: string; grade?: string; sort?: string; page?: number } & Partial<Record<Filter, string>>) {
   const qs = new URLSearchParams()
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') qs.set(k, String(v))
   // Skip the browser's cache: Cloudflare's zone settings can stretch it to hours, which hid new grades
   // and verified marks. The API's own edge cache still answers repeat requests for a minute.
   const res = await fetch(`/api/servers?${qs}`, { headers: { Accept: 'application/json' }, cache: 'no-store' })
-  const data = (await res.json().catch(() => null)) as { servers?: DirectoryEntry[]; total?: number; pageSize?: number } | null
+  const data = (await res.json().catch(() => null)) as { servers?: DirectoryEntry[]; total?: number; pageSize?: number; filters?: Filter[] } | null
   if (!res.ok || !data?.servers) throw new ApiError('The directory could not be loaded.', 'server')
-  return { servers: data.servers, total: data.total ?? 0, pageSize: data.pageSize ?? 30 }
+  return { servers: data.servers, total: data.total ?? 0, pageSize: data.pageSize ?? 30, filters: data.filters ?? [] }
 }
+
+async function get<T>(path: string): Promise<T> {
+  const res = await fetch(path, { headers: { Accept: 'application/json' } })
+  const data = (await res.json().catch(() => null)) as T | null
+  if (!res.ok || !data) throw new ApiError('These numbers could not be loaded.', 'server')
+  return data
+}
+
+/** The directory's totals, refreshed every six hours. */
+export const getStats = () => get<DirectoryStats>('/api/stats')
+/** One entry a day, oldest first. */
+export const getStatsHistory = async () => (await get<{ days: StatsDay[] }>('/api/stats/history')).days
 
 export const subscribeWebhook = (id: string, url: string, token: string) =>
   post<{ ok: true; id: string; secret: string; format: 'json' | 'slack' | 'discord' }>('/api/webhooks', { id, url, token })

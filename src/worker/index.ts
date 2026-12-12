@@ -14,10 +14,11 @@ import { claimSignIn, clientMetadata, COOKIE, finishSignIn, PENDING_TTL_S, purge
 import { claimAttempt, finishAttempt, nextCandidates, syncDue, syncStep, trustedRegistryLinks, type QueuedServer } from './registry'
 import { checksAllowedNow, inWaves, overBudget, recordUsage, usedToday, WriteMeter } from './budget'
 import { rateKey, targetKey, withinLimit } from './ratelimit'
-import { directoryPage, refreshSnapshotIfDue, sitemapEntries } from './directory'
+import { directoryPage, filtersFrom, offeredFilters, refreshSnapshotIfDue, sitemapEntries } from './directory'
+import { PAGE_TITLES } from '../page-titles'
 import { looksSecret } from '../security/secret-url'
 import { refreshStatsIfDue, statsHistory, storedStats } from './stats'
-import { backfillToolsText, embedPending, searchServers } from './search'
+import { backfillToolsText, backfillToolWrites, embedPending, regradeTouched, searchServers } from './search'
 import { blockServer, canonicalUrl, dueForRecheck, listedIds, listServers, loadGrade, loadReport, PAGE_SIZE, recordFailure, saveReport, serverId, serverUrl, signReport, verifyReceipt } from './store'
 import { checkTarget, reserveZone } from '../security/target'
 import { verifyTurnstile, type TurnstileEnv } from './turnstile'
@@ -229,26 +230,31 @@ app.get('/api/report/:id', async (c) => {
   const m = found.meta
   const links = m.registry_name ? trustedRegistryLinks(m.registry_name, m.url, m.website_url, m.repository_url) : undefined
   const registry = m.registry_name ? { name: m.registry_name, description: m.description, ...links } : undefined
-  return c.json({ ok: true, id, report: found.report, listed: !!m.listed, blocked: !!m.blocked, verifiedAt: m.owner_verified_at ?? null, registry }, 200, { 'Cache-Control': 'public, max-age=60' })
+  // When it was listed and each grade change since, newest first (events are kept for six months).
+  const history = m.listed && !m.blocked ? (await recentEvents(c.env.DB, id, 12)).map((e) => ({ type: e.type, at: e.at, grade: e.grade, previousGrade: e.prev_grade, score: e.score, previousScore: e.prev_score })) : []
+  return c.json({ ok: true, id, report: found.report, listed: !!m.listed, blocked: !!m.blocked, verifiedAt: m.owner_verified_at ?? null, registry, history }, 200, { 'Cache-Control': 'public, max-age=60' })
 })
 
-// The public directory: listed servers, searchable and filterable.
+// The public directory: listed servers, searchable, and narrowed by grade and by what's in FILTERS
+// (directory.ts), as in ?open=1&current=1.
 app.get('/api/servers', async (c) => {
   const search = (c.req.query('q') ?? '').trim().slice(0, 100)
   const grade = (c.req.query('grade') ?? '').toUpperCase()
   const sortParam = c.req.query('sort')
   const page = Math.min(1000, Math.max(1, Number.parseInt(c.req.query('page') ?? '1', 10) || 1))
-  const gradeFilter = /^[ABCDF]$/.test(grade) ? { grade } : {}
+  const narrow = { ...(/^[ABCDF]$/.test(grade) ? { grade } : {}), filters: filtersFrom((name) => c.req.query(name)) }
+  // Cache keys are built from checked values only, so made-up parameters can't fill the cache.
+  const narrowKey = { grade: narrow.grade ?? '', filters: narrow.filters.join(',') }
   if (!search) {
     // Pages come from the stored directory snapshot (about 30 rows read for any page), are cached at
     // the edge for a minute under validated parameters only, and misses are rate-limited per visitor.
     const pageCache = (caches as unknown as { default: Cache }).default
     const sort = sortParam === 'recent' ? 'recent' : 'grade'
-    const pageKey = new Request(new URL(`/api/servers?${new URLSearchParams({ sort, page: String(page), grade: gradeFilter.grade ?? '' })}`, c.req.url))
+    const pageKey = new Request(new URL(`/api/servers?${new URLSearchParams({ sort, page: String(page), ...narrowKey })}`, c.req.url))
     const cached = await pageCache.match(pageKey)
     if (cached) return cached
     if (!(await withinLimit(c.env.CHECK_LIMITER, c.req.header('CF-Connecting-IP'), 'list'))) return c.json({ ok: false, error: 'rate-limited', message: 'Too many requests. Try again in a minute.' }, 429)
-    const result = await directoryPage(c.env.DB, { sort, page, pageSize: PAGE_SIZE, pinnedUrl: OWN_MCP_URL, ...gradeFilter })
+    const result = await directoryPage(c.env.DB, { sort, page, pageSize: PAGE_SIZE, pinnedUrl: OWN_MCP_URL, ...narrow })
     const res = c.json({ ok: true, ...result, page, pageSize: PAGE_SIZE }, 200, { 'Cache-Control': 'public, max-age=60' })
     c.executionCtx.waitUntil(pageCache.put(pageKey, res.clone()))
     return res
@@ -257,13 +263,13 @@ app.get('/api/servers', async (c) => {
   // Searches cost an embedding each, so identical ones are answered from the edge cache for a minute.
   // The Workers runtime adds caches.default; the DOM types used by the app don't know it.
   const cache = (caches as unknown as { default: Cache }).default
-  const key = new Request(new URL(`/api/servers?${new URLSearchParams({ q: search.toLowerCase(), sort: sortParam ?? '', page: String(page), grade })}`, c.req.url))
+  const key = new Request(new URL(`/api/servers?${new URLSearchParams({ q: search.toLowerCase(), sort: sortParam ?? '', page: String(page), ...narrowKey })}`, c.req.url))
   const hit = await cache.match(key)
   if (hit) return hit
   if (!(await withinLimit(c.env.CHECK_LIMITER, c.req.header('CF-Connecting-IP'), 'search'))) return c.json({ ok: false, error: 'rate-limited', message: 'Too many searches. Try again in a minute.' }, 429)
   const sort = sortParam === 'recent' || sortParam === 'grade' ? sortParam : 'relevance'
-  const result = await searchServers(c.env, { search, sort, page, pageSize: PAGE_SIZE, pinnedUrl: OWN_MCP_URL, ...gradeFilter })
-  const res = c.json({ ok: true, ...result, page, pageSize: PAGE_SIZE }, 200, { 'Cache-Control': 'public, max-age=60' })
+  const [result, filters] = await Promise.all([searchServers(c.env, { search, sort, page, pageSize: PAGE_SIZE, pinnedUrl: OWN_MCP_URL, ...narrow }), offeredFilters(c.env.DB)])
+  const res = c.json({ ok: true, ...result, filters, page, pageSize: PAGE_SIZE }, 200, { 'Cache-Control': 'public, max-age=60' })
   c.executionCtx.waitUntil(cache.put(key, res.clone()))
   return res
 })
@@ -423,9 +429,10 @@ app.get('/sitemap.xml', async (c) => {
   const ownId = await serverId(OWN_MCP_URL)
   const urls = [
     `<url><loc>${origin}/</loc></url>`,
-    `<url><loc>${origin}/servers</loc></url>`,
+    ...['/servers', '/trends', '/methodology'].map((path) => `<url><loc>${origin}${path}</loc></url>`),
     `<url><loc>${origin}/r/${ownId}</loc></url>`,
-    ...servers.map((s) => `<url><loc>${origin}/r/${s.id}</loc><lastmod>${s.date}</lastmod></url>`),
+    // A sitemap file holds at most 50,000 addresses.
+    ...servers.slice(0, 49_900).map((s) => `<url><loc>${origin}/r/${s.id}</loc><lastmod>${s.date}</lastmod></url>`),
   ]
   const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`
   const res = c.body(xml, 200, { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=3600' })
@@ -433,15 +440,19 @@ app.get('/sitemap.xml', async (c) => {
   return res
 })
 
-app.get('/servers', async (c) => {
-  const origin = new URL(c.req.url).origin
-  return withMeta(c.env, c.req.url, {
-    title: 'MCP server directory: graded public MCP servers · MCP Check',
-    description: 'Browse public MCP servers graded A to F on spec compliance, tool quality, OAuth, security and speed. Re-checked every week.',
-    url: `${origin}/servers`,
-    image: `${origin}/og.png`,
+// Pages with their own title and description for search engines and link previews.
+const PAGES: Record<string, { title: string; description: string }> = {
+  '/servers': { title: PAGE_TITLES.servers, description: 'Browse public MCP servers graded A to F on spec compliance, tool quality, OAuth, security and speed. Re-checked regularly.' },
+  '/trends': { title: PAGE_TITLES.trends, description: 'How public MCP servers are doing, day by day: grades, spec versions, and what servers most often get wrong.' },
+  '/compare': { title: PAGE_TITLES.compare, description: 'Two MCP servers side by side: grade, spec version, sign-in, tools, and every check they differ on.' },
+  '/methodology': { title: PAGE_TITLES.methodology, description: 'Every check MCP Check runs on a server, how much each one counts, and how the score becomes a grade.' },
+}
+for (const [path, meta] of Object.entries(PAGES)) {
+  app.get(path, (c) => {
+    const { origin } = new URL(c.req.url)
+    return withMeta(c.env, c.req.url, { ...meta, url: `${origin}${path}`, image: `${origin}/og.png` })
   })
-})
+}
 
 // README badge. GitHub caches images through its own proxy, so this is fetched rarely.
 app.get('/badge/:file', async (c) => {
@@ -498,7 +509,7 @@ async function withMeta(env: Env, requestUrl: string, m: { title: string; descri
 }
 
 // The cron trigger fires every five minutes. Each run, while today's budgets last (see budget.ts):
-// 1. embeds changed servers for search;
+// 1. embeds changed servers for search, and fills in what a few older servers' tools can do;
 // 2. once an hour: tool text for older reports, the stats and directory snapshot when due, expired
 //    sign-ins and private links, MCP Check's own server; and once a day, old alert events;
 // 3. reads one page of the registry while a (weekly) sync is in progress;
@@ -529,6 +540,26 @@ async function tick(rawEnv: Env) {
       (n) => n && console.log('embedded', n),
       (err) => console.error('embedding failed', String(err)),
     )
+    // Unpacking reports takes CPU, so this runs in its own invocation. It stops once every server is done.
+    const writes = env.CHECKER ? env.CHECKER.backfillWrites() : backfillToolWrites(env.DB).then((n) => ({ n, rows: 0 }))
+    await Promise.resolve(writes).then(
+      (r) => {
+        meter.rows += r.rows
+        if (r.n) console.log('tool writes filled', r.n)
+      },
+      (err) => console.error('tool writes backfill failed', String(err)),
+    )
+    // Every fifteen minutes, so it doesn't crowd checks out of the day's write budget.
+    if (now.getUTCMinutes() % 15 < 5) {
+      const regraded = env.CHECKER ? env.CHECKER.regrade() : regradeTouched(env.DB).then((n) => ({ n, rows: 0 }))
+      await Promise.resolve(regraded).then(
+        (r) => {
+          meter.rows += r.rows
+          if (r.n) console.log('regraded', r.n)
+        },
+        (err) => console.error('regrading failed', String(err)),
+      )
+    }
     if (hourly) {
       // Unpacking older reports takes CPU, so it runs in its own invocation.
       const backfill = env.CHECKER ? env.CHECKER.backfill() : backfillToolsText(env.DB).then((n) => ({ n, rows: 0 }))
@@ -621,6 +652,20 @@ export class Checker extends WorkerEntrypoint<Env> {
   async backfill(): Promise<{ n: number; rows: number }> {
     const meter = new WriteMeter()
     const n = await backfillToolsText(meter.db(this.env.DB))
+    return { n, rows: meter.rows }
+  }
+
+  /** Fill in what a few older servers' tools can do. */
+  async backfillWrites(): Promise<{ n: number; rows: number }> {
+    const meter = new WriteMeter()
+    const n = await backfillToolWrites(meter.db(this.env.DB))
+    return { n, rows: meter.rows }
+  }
+
+  /** Apply the newest grading rules to a few stored reports they might change. */
+  async regrade(): Promise<{ n: number; rows: number }> {
+    const meter = new WriteMeter()
+    const n = await regradeTouched(meter.db(this.env.DB))
     return { n, rows: meter.rows }
   }
 

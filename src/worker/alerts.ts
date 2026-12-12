@@ -44,7 +44,7 @@ export function eventText(e: ServerEvent): string {
       return `${label(e)} ${better ? 'improved' : 'dropped'} from ${e.prev_grade} to ${e.grade} (${e.prev_score} → ${e.score}/100)`
     }
     case 'unreachable':
-      return `${label(e)} stopped responding to weekly checks and was removed from the directory`
+      return `${label(e)} stopped responding to checks and was removed from the directory`
   }
 }
 

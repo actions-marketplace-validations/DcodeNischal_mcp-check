@@ -179,6 +179,19 @@ export class McpClient {
     return this.request('tools/call', { name, arguments: args }, name)
   }
 
+  /**
+   * Send the request that connected once more, to time it again. Call it last: some servers drop the
+   * first session when a second one starts. Not for HTTP+SSE, where the stream would have to be reopened.
+   */
+  async connectAgain(): Promise<PostResult | undefined> {
+    if (this.era === 'legacy-sse') return undefined
+    if (this.era !== 'legacy-streamable') return this.wire.post(this.url, this.modernBody('server/discover', {}), this.modernHeaders('server/discover'))
+    const again = await this.wire.post(this.url, this.body('initialize', this.initializeParams(this.version ?? LEGACY_VERSIONS[0])))
+    const sessionId = again.exchange.responseHeaders['mcp-session-id']
+    if (sessionId && sessionId !== this.sessionId) await this.wire.request('DELETE', this.url, { ...this.legacyHeaders(), 'Mcp-Session-Id': sessionId })
+    return again
+  }
+
   /** End the session politely (legacy streamable) or drop the stream (SSE). */
   async close() {
     if (this.era === 'legacy-streamable' && this.sessionId) {

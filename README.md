@@ -89,6 +89,10 @@ re-checked:
 from the official MCP Registry, plus servers people share, re-checked regularly with the oldest reports first.
 
 - **Search** by name, tool or meaning: "send email" also finds email servers that never say "send".
+- **Filter** by grade, no sign-in, or the current spec, and [compare](https://mcp.nischaldhakal.com.np/compare) two servers.
+- **Add to your client:** each report has the setup for Claude Code, Cursor, VS Code and Claude, and a button that
+  copies every problem and its fix as a prompt for your coding agent.
+- **[Trends](https://mcp.nischaldhakal.com.np/trends):** grades, spec versions and common problems, day by day.
 - **Alerts:** every server has a [feed](https://mcp.nischaldhakal.com.np/feed.xml), and you can add a
   webhook (Slack and Discord included) that fires when a grade changes.
 - **Owners** can verify their server for a verified tick, or remove it, by serving one line at

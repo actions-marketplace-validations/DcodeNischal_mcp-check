@@ -23,7 +23,7 @@ describe('alert text', () => {
     expect(eventText(event())).toBe('Docs <Search> & more improved from C to A (74 → 93/100)')
     expect(eventText(event({ grade: 'D', prev_grade: 'B', score: 61, prev_score: 85 }))).toBe('Docs <Search> & more dropped from B to D (85 → 61/100)')
     expect(eventText(event({ type: 'listed', prev_grade: null, prev_score: null }))).toBe('Docs <Search> & more was added to the directory with grade A (93/100)')
-    expect(eventText(event({ type: 'unreachable', name: null }))).toBe('docs.example.com stopped responding to weekly checks and was removed from the directory')
+    expect(eventText(event({ type: 'unreachable', name: null }))).toBe('docs.example.com stopped responding to checks and was removed from the directory')
   })
 })
 
