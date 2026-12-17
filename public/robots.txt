@@ -1,5 +1,8 @@
 User-agent: *
 Allow: /
 Disallow: /api/
+# One address per pair of servers, and the form with a URL filled in: endless copies of two pages.
+Disallow: /compare
+Disallow: /*?url=
 
 Sitemap: https://mcp.nischaldhakal.com.np/sitemap.xml

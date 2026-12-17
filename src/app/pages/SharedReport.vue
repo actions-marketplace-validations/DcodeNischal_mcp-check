@@ -27,7 +27,7 @@
         <template #actions>
           <div class="flex flex-wrap items-center gap-3">
             <RouterLink :to="{ path: '/', query: { url: report.url } }" class="rounded-lg bg-white px-4 py-2 text-sm text-black">Check again</RouterLink>
-            <RouterLink v-if="listed" :to="{ path: '/compare', query: { a: id } }" class="rounded-lg border border-white/20 px-4 py-2 text-sm text-white transition hover:border-white/50">Compare</RouterLink>
+            <RouterLink v-if="listed" :to="{ path: '/compare', query: { a: id } }" rel="nofollow" class="rounded-lg border border-white/20 px-4 py-2 text-sm text-white transition hover:border-white/50">Compare</RouterLink>
             <p class="text-xs text-silver">Re-checking and sharing updates this report and its badge.</p>
             <RouterLink v-if="listed" to="/servers" class="ml-auto rounded-full bg-emerald-400/10 px-3 py-1 text-xs text-emerald-300">In the public directory</RouterLink>
           </div>

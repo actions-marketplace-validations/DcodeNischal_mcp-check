@@ -15,7 +15,6 @@ import { claimAttempt, finishAttempt, nextCandidates, syncDue, syncStep, trusted
 import { checksAllowedNow, inWaves, overBudget, recordUsage, usedToday, WriteMeter } from './budget'
 import { rateKey, targetKey, withinLimit } from './ratelimit'
 import { directoryPage, filtersFrom, offeredFilters, refreshSnapshotIfDue, sitemapEntries } from './directory'
-import { PAGE_TITLES } from '../page-titles'
 import { looksSecret } from '../security/secret-url'
 import { refreshStatsIfDue, statsHistory, storedStats } from './stats'
 import { backfillToolsText, backfillToolWrites, embedPending, regradeTouched, searchServers } from './search'
@@ -439,20 +438,6 @@ app.get('/sitemap.xml', async (c) => {
   c.executionCtx.waitUntil(cache.put(key, res.clone()))
   return res
 })
-
-// Pages with their own title and description for search engines and link previews.
-const PAGES: Record<string, { title: string; description: string }> = {
-  '/servers': { title: PAGE_TITLES.servers, description: 'Browse public MCP servers graded A to F on spec compliance, tool quality, OAuth, security and speed. Re-checked regularly.' },
-  '/trends': { title: PAGE_TITLES.trends, description: 'How public MCP servers are doing, day by day: grades, spec versions, and what servers most often get wrong.' },
-  '/compare': { title: PAGE_TITLES.compare, description: 'Two MCP servers side by side: grade, spec version, sign-in, tools, and every check they differ on.' },
-  '/methodology': { title: PAGE_TITLES.methodology, description: 'Every check MCP Check runs on a server, how much each one counts, and how the score becomes a grade.' },
-}
-for (const [path, meta] of Object.entries(PAGES)) {
-  app.get(path, (c) => {
-    const { origin } = new URL(c.req.url)
-    return withMeta(c.env, c.req.url, { ...meta, url: `${origin}${path}`, image: `${origin}/og.png` })
-  })
-}
 
 // README badge. GitHub caches images through its own proxy, so this is fetched rarely.
 app.get('/badge/:file', async (c) => {
