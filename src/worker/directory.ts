@@ -60,25 +60,68 @@ export interface Snapshot {
   filters: Filter[]
 }
 
-const pack = (n: number, width: number) => n.toString(36).padStart(width, '0')
 const bitsAt = (rows: string, i: number) => Number.parseInt(rows[i * ROW_CHARS + ID_CHARS + 1]!, 16)
 const idAt = (rows: string, i: number) => rows.slice(i * ROW_CHARS, i * ROW_CHARS + ID_CHARS)
 
+/** SQL for a whole number in base 36, padded with zeros to a fixed width. */
+const packSql = (n: string, width: number) =>
+  Array.from({ length: width }, (_, k) => `substr('0123456789abcdefghijklmnopqrstuvwxyz', (${n}) / ${36 ** (width - 1 - k)} % 36 + 1, 1)`).join(' || ')
+
+/** When a server was checked, in seconds: six base-36 digits last until 2038. */
+const TIME_CHARS = 6
+
+/**
+ * The database sorts and packs the directory and returns finished strings, because handling 34,000
+ * rows here took about 65 ms of CPU and the free plan allows a run 10 ms. It reads each listed server
+ * once. Keep it to one plain scan: D1 also bills the temporary tables behind window functions and
+ * materialized CTEs, and a version that ranked by recency in SQL as well read eight times as much.
+ */
+export const snapshotSql = `
+  SELECT group_concat(packed, '') AS packed_rows, group_concat(checked, '') AS times, ${FILTER_NAMES.map((f) => `MAX(bits & ${FILTERS[f].bit})`).join(' + ')} AS seen
+  FROM (
+    SELECT id || grade || ${packSql('bits', 1)} || ${packSql('unixepoch(checked_at) / 86400', 3)} AS packed, ${packSql('unixepoch(checked_at)', TIME_CHARS)} AS checked, bits
+    FROM (
+      SELECT s.id, s.grade, s.partial, s.score, s.name, s.checked_at, ${FILTER_NAMES.map((f) => `(CASE WHEN ${FILTERS[f].sql} THEN ${FILTERS[f].bit} ELSE 0 END)`).join(' + ')} AS bits
+      FROM servers s WHERE s.listed = 1 AND s.blocked = 0 AND s.url != ?1
+    )
+    ORDER BY grade ASC, partial ASC, score DESC, name ASC
+  )`
+
+/**
+ * Positions in the packed rows, most recently checked first, packed at a fixed width. Each time and
+ * position become one number, since sorting plain numbers is far quicker than comparing dates.
+ */
+export function byRecency(times: string): string {
+  const count = times.length / TIME_CHARS
+  const digit = (at: number) => {
+    const c = times.charCodeAt(at)
+    return c < 58 ? c - 48 : c - 87
+  }
+  const PLACES = 36 ** RANK_CHARS
+  const LATEST = 36 ** TIME_CHARS
+  const keys = new Float64Array(count)
+  for (let i = 0; i < count; i++) {
+    let seconds = 0
+    for (let k = 0; k < TIME_CHARS; k++) seconds = seconds * 36 + digit(i * TIME_CHARS + k)
+    keys[i] = (LATEST - seconds) * PLACES + i
+  }
+  keys.sort()
+  let out = ''
+  for (const key of keys) out += (key % PLACES).toString(36).padStart(RANK_CHARS, '0')
+  return out
+}
+
 async function buildSnapshot(db: D1Database, excludeUrl: string): Promise<Snapshot> {
-  const bits = FILTER_NAMES.map((f) => `(CASE WHEN ${FILTERS[f].sql} THEN ${FILTERS[f].bit} ELSE 0 END)`).join(' + ')
-  const { results } = await db
-    .prepare(`SELECT s.id, s.grade, s.checked_at, ${bits} AS bits FROM servers s WHERE s.listed = 1 AND s.blocked = 0 AND s.url != ?1
-              ORDER BY s.grade ASC, s.partial ASC, s.score DESC, s.name ASC`)
-    .bind(excludeUrl)
-    .all<{ id: string; grade: string; checked_at: string; bits: number }>()
+  const built = await db.prepare(snapshotSql).bind(excludeUrl).first<{ packed_rows: string | null; times: string | null; seen: number | null }>()
   // Older servers' tools are still being read for "read-only" (see backfillToolWrites in search.ts):
   // until that pass is done, the filter would leave out servers that belong in it.
   const writesKnown = (await db.prepare(`SELECT value FROM settings WHERE key = 'tool_writes_position'`).first<string>('value')) === 'done'
+  const seen = built?.seen ?? 0
   return {
     at: new Date().toISOString(),
-    rows: results.map((r) => `${r.id}${r.grade}${r.bits.toString(16)}${pack(Math.floor(Date.parse(r.checked_at) / DAY_MS), 3)}`).join(''),
-    recent: results.map((_, i) => i).sort((a, b) => results[b]!.checked_at.localeCompare(results[a]!.checked_at)).map((i) => pack(i, RANK_CHARS)).join(''),
-    filters: FILTER_NAMES.filter((f) => (f !== 'readonly' || writesKnown) && results.some((r) => r.bits & FILTERS[f].bit)),
+    rows: built?.packed_rows ?? '',
+    recent: byRecency(built?.times ?? ''),
+    filters: FILTER_NAMES.filter((f) => (f !== 'readonly' || writesKnown) && seen & FILTERS[f].bit),
   }
 }
 

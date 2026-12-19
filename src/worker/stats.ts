@@ -58,12 +58,14 @@ export interface DirectoryStats {
 
 const LISTED = `listed = 1 AND blocked = 0`
 
-const STATS_EVERY_MS = 6 * 60 * 60 * 1000
-const REGISTRY_EVERY_MS = 24 * 60 * 60 * 1000
+// A little under a day, so a daily refresh that starts a few seconds early still counts it.
+const REGISTRY_EVERY_MS = 23 * 60 * 60 * 1000
+/** The UTC day of the last refresh attempt, whether or not it finished. */
+const TRIED_KEY = 'directory_stats_tried'
 
 /**
- * The stored stats, refreshed by the cron run every six hours (counting reads thousands of rows,
- * too many to do on every request). Computed on the spot only if none exist yet.
+ * The stored stats, refreshed by the cron run once a day (counting reads about ten rows per
+ * listed server, too many to do on every request). Computed on the spot only if none exist yet.
  */
 export async function storedStats(db: D1Database): Promise<DirectoryStats> {
   await ensureSchema(db)
@@ -71,12 +73,19 @@ export async function storedStats(db: D1Database): Promise<DirectoryStats> {
   return row ? (JSON.parse(row) as DirectoryStats) : refreshStats(db)
 }
 
-/** Recompute and store the stats if they're older than six hours. Returns true if it did. */
-export async function refreshStatsIfDue(db: D1Database): Promise<boolean> {
+/**
+ * Recompute and store the stats, at most once per UTC day. Returns true if it did.
+ *
+ * The attempt is recorded before the counting starts: a run that dies partway has already read every
+ * row, so retrying it each hour would use up the account's 5M rows read a day. It waits for tomorrow.
+ */
+export async function refreshStatsIfDue(db: D1Database, now = Date.now()): Promise<boolean> {
+  const day = new Date(now).toISOString().slice(0, 10)
+  const tried = await db.prepare(`SELECT value FROM settings WHERE key = '${TRIED_KEY}'`).first<string>('value')
+  if (tried === day) return false
+  await db.prepare(`INSERT INTO settings (key, value) VALUES ('${TRIED_KEY}', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1`).bind(day).run()
   const row = await db.prepare(`SELECT value FROM settings WHERE key = 'directory_stats'`).first<string>('value')
-  const previous = row ? (JSON.parse(row) as DirectoryStats) : undefined
-  if (previous && Date.now() - Date.parse(previous.updatedAt) < STATS_EVERY_MS) return false
-  await refreshStats(db, previous)
+  await refreshStats(db, row ? (JSON.parse(row) as DirectoryStats) : undefined)
   return true
 }
 

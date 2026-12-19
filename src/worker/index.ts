@@ -495,8 +495,8 @@ async function withMeta(env: Env, requestUrl: string, m: { title: string; descri
 
 // The cron trigger fires every five minutes. Each run, while today's budgets last (see budget.ts):
 // 1. embeds changed servers for search, and fills in what a few older servers' tools can do;
-// 2. once an hour: tool text for older reports, the stats and directory snapshot when due, expired
-//    sign-ins and private links, MCP Check's own server; and once a day, old alert events;
+// 2. once an hour: tool text for older reports, the directory snapshot when due, expired
+//    sign-ins and private links, MCP Check's own server; and once a day, old alert events and the stats;
 // 3. reads one page of the registry while a (weekly) sync is in progress;
 // 4. runs the checks the day's pace allows, up to CHECKS_PER_RUN in waves of CHECKERS at once, each
 //    through the Checker entrypoint so every check has its own CPU budget (one run alone has 10 ms
@@ -555,12 +555,27 @@ async function tick(rawEnv: Env) {
         },
         (err) => console.error('backfill failed', String(err)),
       )
-      await refreshStatsIfDue(env.DB).catch((err) => console.error('stats failed', String(err)))
-      await refreshSnapshotIfDue(env.DB, OWN_MCP_URL).catch((err) => console.error('directory snapshot failed', String(err)))
+      // Counting and sorting the whole directory, each in its own invocation with its own CPU budget.
+      const snapshot = env.CHECKER ? env.CHECKER.refreshSnapshot() : refreshSnapshotIfDue(env.DB, OWN_MCP_URL).then((done) => ({ done, rows: 0 }))
+      await Promise.resolve(snapshot).then(
+        (r) => {
+          meter.rows += r.rows
+          if (r.done) console.log('directory snapshot refreshed')
+        },
+        (err) => console.error('directory snapshot failed', String(err)),
+      )
       await purgeExpiredSignIns(env.DB).catch((err) => console.error('sign-in purge failed', String(err)))
       await purgeExpiredPrivateReports(env.DB).catch((err) => console.error('private report purge failed', String(err)))
       await checkOwnServer(env).catch((err) => console.error('own server check failed', String(err)))
       if (now.getUTCHours() === 0) await pruneEvents(env.DB).catch((err) => console.error('event prune failed', String(err)))
+      const stats = env.CHECKER ? env.CHECKER.refreshStats() : refreshStatsIfDue(env.DB).then((done) => ({ done, rows: 0 }))
+      await Promise.resolve(stats).then(
+        (r) => {
+          meter.rows += r.rows
+          if (r.done) console.log('stats refreshed')
+        },
+        (err) => console.error('stats failed', String(err)),
+      )
     }
     if (await syncDue(env.DB)) {
       await syncStep(env.DB).then(
@@ -652,6 +667,20 @@ export class Checker extends WorkerEntrypoint<Env> {
     const meter = new WriteMeter()
     const n = await regradeTouched(meter.db(this.env.DB))
     return { n, rows: meter.rows }
+  }
+
+  /** Rebuild the directory snapshot if it's due. */
+  async refreshSnapshot(): Promise<{ done: boolean; rows: number }> {
+    const meter = new WriteMeter()
+    const done = await refreshSnapshotIfDue(meter.db(this.env.DB), OWN_MCP_URL)
+    return { done, rows: meter.rows }
+  }
+
+  /** Recount the directory stats if today's count hasn't been tried yet. */
+  async refreshStats(): Promise<{ done: boolean; rows: number }> {
+    const meter = new WriteMeter()
+    const done = await refreshStatsIfDue(meter.db(this.env.DB))
+    return { done, rows: meter.rows }
   }
 
   /** Send queued webhook deliveries. */

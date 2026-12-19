@@ -31,7 +31,7 @@ regraded in the background, and a grade that changes only because the rules chan
 One cron trigger fires every minute. Each run:
 
 1. Does upkeep: fills in derived columns for older reports (and regrades them after a rule change),
-   embeds changed servers for search, refreshes the directory stats every 30 minutes, checks MCP Check's
+   embeds changed servers for search, refreshes the directory stats once a day, checks MCP Check's
    own server once a day, and sends queued webhook deliveries.
 2. While the daily sync of the [official MCP Registry](https://registry.modelcontextprotocol.io) is in
    progress, reads one page of it (latest versions only).

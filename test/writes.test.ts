@@ -322,6 +322,26 @@ describe('directory pages', () => {
     expect(recent.servers.map((s) => s.url)).toEqual(['https://s2.example.com/mcp', 'https://s1.example.com/mcp'])
   })
 
+  it('are packed by the database in grade order, with each server’s place by recency', async () => {
+    const { refreshSnapshot } = await import('../src/worker/directory')
+    const insert = raw.prepare(`INSERT INTO servers (id, url, name, grade, score, partial, auth_required, report, checked_at, created_at, updated_at, listed)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, x'00', ?, '', '', 1)`)
+    // Enough servers for places past 36, with ties in both orders.
+    for (let i = 0; i < 100; i++) {
+      const at = new Date(Date.parse('2026-11-01T00:00:00.123Z') + ((i * 37) % 60) * 13 * 3_600_000).toISOString()
+      insert.run(`pack${String(i).padStart(8, '0')}`, `https://p${i}.pack.example/mcp`, `p${String(i).padStart(3, '0')}`, 'ABCDF'[i % 5]!, 50 + (i % 7), i % 2, i % 3 ? 1 : 0, at)
+    }
+    const snap = await refreshSnapshot(DB, URL_)
+    type Row = { id: string; grade: string; checked_at: string; auth_required: number; spec_version: string | null; tool_writes: number | null; owner_verified_at: string | null }
+    const rows = raw.prepare(`SELECT * FROM servers WHERE listed = 1 AND blocked = 0 AND url != ? ORDER BY grade, partial, score DESC, name`).all(URL_) as unknown as Row[]
+    const base36 = (n: number, width: number) => n.toString(36).padStart(width, '0')
+    const bits = (r: Row) => (r.auth_required ? 0 : 1) + (r.spec_version === '2026-07-28' ? 2 : 0) + (r.tool_writes === 0 ? 4 : 0) + (r.owner_verified_at ? 8 : 0)
+    expect(snap.rows).toBe(rows.map((r) => `${r.id}${r.grade}${bits(r).toString(16)}${base36(Math.floor(Date.parse(r.checked_at) / 86_400_000), 3)}`).join(''))
+    const byRecency = rows.map((_, i) => i).sort((a, b) => rows[b]!.checked_at.localeCompare(rows[a]!.checked_at))
+    expect(snap.recent).toBe(byRecency.map((i) => base36(i, 4)).join(''))
+    raw.prepare(`DELETE FROM servers WHERE url LIKE 'https://%.pack.example/mcp'`).run()
+  })
+
   it('can be narrowed by what servers are like, and only offer filters that are ready', async () => {
     const { directoryPage, offeredFilters, refreshSnapshot, sitemapEntries } = await import('../src/worker/directory')
     const id = async (i: number) => serverId(`https://s${i}.example.com/mcp`)
@@ -499,14 +519,37 @@ describe('what a server’s tools can do', () => {
     expect(stats.originOpen).toMatchObject({ canWrite: 1, unannotated: 1, readOnly: 1, unknown: 0 })
     expect(stats.originOpen!.total).toBeGreaterThanOrEqual(3)
 
-    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
+    raw.prepare(`DELETE FROM settings WHERE key LIKE 'directory_stats%'`).run()
     expect(await refreshStatsIfDue(DB)).toBe(true)
     const history = await statsHistory(DB)
     expect(history.at(-1)).toMatchObject({ day: new Date().toISOString().slice(0, 10), listed: stats.listed, originOpen: stats.originOpen })
     // A second refresh the same day rewrites the day's row rather than adding one.
-    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
-    await refreshStatsIfDue(DB)
+    raw.prepare(`DELETE FROM settings WHERE key LIKE 'directory_stats%'`).run()
+    expect(await refreshStatsIfDue(DB)).toBe(true)
     expect((await statsHistory(DB)).length).toBe(history.length)
+  })
+
+  it('are counted once a day, and a refresh that fails isn’t retried until the next day', async () => {
+    raw.prepare(`DELETE FROM settings WHERE key LIKE 'directory_stats%'`).run()
+    let counts = 0
+    let broken = true
+    const flaky = {
+      prepare: (sql: string) => DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        counts++
+        if (broken) throw new Error('run died')
+        return DB.batch(statements)
+      },
+    } as unknown as D1Database
+    const day = Date.parse('2026-12-19T04:00:00.000Z')
+    const hour = 3_600_000
+    await expect(refreshStatsIfDue(flaky, day)).rejects.toThrow('run died')
+    for (let h = 1; h < 20; h++) expect(await refreshStatsIfDue(flaky, day + h * hour)).toBe(false)
+    expect(counts).toBe(1)
+
+    broken = false
+    expect(await refreshStatsIfDue(flaky, day + 20 * hour)).toBe(true)
+    expect(await refreshStatsIfDue(flaky, day + 21 * hour)).toBe(false)
   })
 
   it('is filled in for older servers in one pass, writing only the missing value', async () => {

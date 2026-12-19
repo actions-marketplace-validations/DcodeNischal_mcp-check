@@ -57,7 +57,7 @@
         Every public server in the official MCP Registry is checked in the background: about 2,000 checks a day, spread
         evenly so no host gets a burst. Some of each day's checks always go to re-checking the servers with the oldest
         reports; the rest go to servers not yet checked. A server that can't be reached three times in a row is removed
-        from the directory. Totals are refreshed every six hours, at
+        from the directory. Totals are refreshed once a day, at
         <a href="/api/stats" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">/api/stats</a>,
         with one entry a day at
         <a href="/api/stats/history" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">/api/stats/history</a>.

@@ -132,7 +132,7 @@ async function get<T>(path: string): Promise<T> {
   return data
 }
 
-/** The directory's totals, refreshed every six hours. */
+/** The directory's totals, refreshed once a day. */
 export const getStats = () => get<DirectoryStats>('/api/stats')
 /** One entry a day, oldest first. */
 export const getStatsHistory = async () => (await get<{ days: StatsDay[] }>('/api/stats/history')).days
